@@ -1,0 +1,6 @@
+{
+  "name": "Snow Bros 3D",
+  "description": "Juego arcade 3D inspirado en Snow Bros con físicas de salto, disparo de nieve, congelación de enemigos y bolas de nieve rodantes en React y Three.js.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
