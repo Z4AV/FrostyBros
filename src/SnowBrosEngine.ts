@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { WorldMapController, WorldMapSnapshot } from './WorldMapScene';
 
 // ============================================================================
 // CONFIGURACIÓN DE MODELOS EXTERNOS (.GLB / .GLTF)
@@ -19,7 +20,15 @@ export const EXTERNAL_MODEL_PATHS = {
 export type ElementalHeroId = 'snow' | 'water' | 'electric' | 'wind';
 export type GameMode = 'arcade' | 'story';
 export type CameraMode = 'dynamic' | 'arcade';
-export type GamePhase = 'title' | 'storyIntro' | 'playing' | 'paused' | 'levelClear' | 'gameOver' | 'victory';
+export type GamePhase =
+  | 'title'
+  | 'worldMap'
+  | 'storyIntro'
+  | 'playing'
+  | 'paused'
+  | 'levelClear'
+  | 'gameOver'
+  | 'victory';
 export type CustomModelTarget = 'player' | 'enemyRed' | 'enemyBlue';
 
 export interface HeroDefinition {
@@ -160,6 +169,13 @@ export interface HudSnapshot {
     defeatedSeconds: number | null;
   } | null;
   bonusRainSeconds: number | null;
+  towerClimb: {
+    progressPct: number;
+    atSummit: boolean;
+  } | null;
+  timerSeconds: number | null;
+  ghostActive: boolean;
+  worldMap: WorldMapSnapshot | null;
   customModelsLoaded: Record<CustomModelTarget, boolean>;
 }
 
@@ -173,7 +189,17 @@ interface PlatformDef {
   isFloor?: boolean;
 }
 
-type EnemyKind = 'red' | 'blue' | 'flame' | 'pyroDrop' | 'armored' | 'ninja' | 'monkey';
+type EnemyKind =
+  | 'red'
+  | 'blue'
+  | 'flame'
+  | 'pyroDrop'
+  | 'armored'
+  | 'ninja'
+  | 'monkey'
+  | 'yellowMonkey'
+  | 'blueBird'
+  | 'quadFire';
 type BossKind = 'demon' | 'storm' | 'titan';
 
 interface BossConfig {
@@ -186,9 +212,14 @@ interface BossConfig {
 
 interface LevelDef {
   name: string;
-  theme: 'ice' | 'volcano' | 'storm' | 'glacial';
+  theme: 'desert' | 'jungle' | 'ice' | 'glacial';
   chapterTitle?: string;
   storyText?: string;
+  isTowerClimb?: boolean;
+  towerScrollSpeed?: number;
+  towerTopY?: number;
+  towerCeilingY?: number;
+  towerPuzzleFloors?: Array<{ y: number; spawnY: number; x: number; type: EnemyKind }>;
   platforms: PlatformDef[];
   spawns: Array<{ x: number; y: number; type: EnemyKind; dir: 1 | -1 }>;
   boss?: BossConfig;
@@ -241,9 +272,35 @@ interface EnemyState {
   rollAge: number;
   comboKills: number;
   launchId: number | null;
-  specialMode: 'none' | 'ninjaWindup' | 'ninjaDash' | 'monkeyWindup' | 'monkeyTornado';
+  specialMode:
+    | 'none'
+    | 'ninjaWindup'
+    | 'ninjaDash'
+    | 'monkeyWindup'
+    | 'monkeyTornado'
+    | 'yellowWindup'
+    | 'yellowFireBreath'
+    | 'birdTakeoff'
+    | 'birdSkyPass'
+    | 'birdDescend'
+    | 'quadWindup';
   specialTimer: number;
-  tornadoMesh: THREE.Mesh | null;
+  specialDirX: number;
+  specialDirY: number;
+  birdEggsRemaining: number;
+  birdEggTimer: number;
+  birdSkyY: number;
+  tornadoMesh: THREE.Group | null;
+  flameBreathGroup: THREE.Group | null;
+  ninjaSlashGroup: THREE.Group | null;
+  quadRuneGroup: THREE.Group | null;
+  parachuting: boolean;
+  parachuteMesh: THREE.Group | null;
+  hp: number;
+  maxHp: number;
+  hitCooldown: number;
+  lastHitRollId: number | null;
+  hpPips: THREE.Mesh[];
   aiJumpCooldown: number;
   attackCooldown: number;
   walkCycle: number;
@@ -254,6 +311,16 @@ interface EnemyState {
   auraRing: THREE.Mesh;
   shadow: THREE.Mesh;
   mixer: THREE.AnimationMixer | null;
+}
+
+interface GhostChaserState {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  age: number;
+  mesh: THREE.Group;
+  light: THREE.PointLight;
 }
 
 interface BossState {
@@ -298,9 +365,10 @@ interface EnemyHazard {
   vx: number;
   vy: number;
   gravity: boolean;
+  style: 'fire' | 'ice' | 'egg';
   age: number;
   maxAge: number;
-  mesh: THREE.Mesh;
+  mesh: THREE.Object3D;
 }
 
 interface PickupItem {
@@ -324,6 +392,10 @@ interface BurstParticle {
   maxAge: number;
   scale: number;
   gravityScale?: number;
+  rotSpeedX?: number;
+  rotSpeedY?: number;
+  rotSpeedZ?: number;
+  growRate?: number;
   mesh: THREE.Mesh;
 }
 
@@ -1064,14 +1136,14 @@ export function createHeroModelGroup(hero: HeroDefinition): {
 
 const LEVELS: LevelDef[] = [
   // ==========================================================================
-  // ACTO 1: NIVELES 1–10 (PRIMEROS NIVELES CON RAMPAS DE FÁCIL ACCESO) + JEFE 1 (NV. 11)
+  // ISLA 1: DESIERTO DORADO (NIVELES 1–10 + JEFE 1 EN NV. 11)
   // ==========================================================================
   {
-    name: 'Sendero de Rampas',
-    theme: 'ice',
-    chapterTitle: 'Isla 1 · Archipiélago Glacial',
+    name: 'Sendero de Dunas',
+    theme: 'desert',
+    chapterTitle: 'Isla 1 · Desierto Dorado',
     storyText:
-      '¡La invasión ha comenzado! Recorre 33 pisos divididos en tres grandes islas y sus guardianes. Usa las rampas iniciales para subir con facilidad y domina tu poder elemental.',
+      '¡La aventura comienza bajo el sol abrasador del Desierto Dorado! Sube por las rampas de arenisca, congela a tus enemigos y lánzalos en cadena por las 3 islas del reino.',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
       { x: -3.2, y: 1.9, yLeft: 2.5, yRight: 1.3, width: 13.0, depth: 2.2 },
@@ -1089,8 +1161,8 @@ const LEVELS: LevelDef[] = [
     ],
   },
   {
-    name: 'Laderas Gemelas',
-    theme: 'ice',
+    name: 'Oasis Escalonado',
+    theme: 'desert',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
       { x: -6.2, y: 1.85, yLeft: 2.4, yRight: 1.3, width: 8.4, depth: 2.2 },
@@ -1105,16 +1177,16 @@ const LEVELS: LevelDef[] = [
       { x: -5.8, y: 0, type: 'red', dir: 1 },
       { x: 5.8, y: 0, type: 'red', dir: -1 },
       { x: -6.2, y: 2.0, type: 'red', dir: 1 },
-      { x: 6.2, y: 2.0, type: 'red', dir: -1 },
+      { x: 6.2, y: 2.0, type: 'blue', dir: -1 },
       { x: 0, y: 3.7, type: 'blue', dir: 1 },
-      { x: -5.8, y: 5.8, type: 'red', dir: 1 },
+      { x: -5.8, y: 5.8, type: 'ninja', dir: 1 },
       { x: 5.8, y: 5.8, type: 'blue', dir: -1 },
-      { x: 0, y: 9.4, type: 'blue', dir: -1 },
+      { x: 0, y: 9.4, type: 'flame', dir: -1 },
     ],
   },
   {
-    name: 'Puente del Valle',
-    theme: 'ice',
+    name: 'Templo del Sol',
+    theme: 'desert',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
       { x: -5.5, y: 1.9, yLeft: 1.3, yRight: 2.5, width: 9.4, depth: 2.2 },
@@ -1128,196 +1200,246 @@ const LEVELS: LevelDef[] = [
     ],
     spawns: [
       { x: -7.5, y: 0, type: 'red', dir: 1 },
-      { x: 7.5, y: 0, type: 'red', dir: -1 },
+      { x: 7.5, y: 0, type: 'ninja', dir: -1 },
       { x: -4.5, y: 2.0, type: 'red', dir: 1 },
       { x: 4.5, y: 2.0, type: 'blue', dir: -1 },
-      { x: 0, y: 3.9, type: 'red', dir: 1 },
+      { x: 0, y: 3.9, type: 'flame', dir: 1 },
       { x: -7.2, y: 5.4, type: 'blue', dir: 1 },
-      { x: 7.2, y: 5.4, type: 'red', dir: -1 },
+      { x: 7.2, y: 5.4, type: 'ninja', dir: -1 },
       { x: 0, y: 7.0, type: 'blue', dir: 1 },
     ],
   },
   {
-    name: 'Escalinata de Escarcha',
-    theme: 'ice',
+    name: 'Balcón de la Esfinge',
+    theme: 'desert',
+    chapterTitle: 'Desafío · Pisos Inalcanzables',
+    storyText:
+      '¡Cuidado! Algunos pisos altos del desierto son imposibles de alcanzar con un salto normal. Encierra a un enemigo debajo del borde, súbete sobre su esfera y salta para ascender.',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
-      { x: 4.0, y: 1.8, yLeft: 1.3, yRight: 2.3, width: 11.8, depth: 2.2 },
-      { x: -5.6, y: 3.4, yLeft: 4.0, yRight: 2.8, width: 9.2, depth: 2.2 },
-      { x: 4.2, y: 5.1, yLeft: 4.5, yRight: 5.7, width: 11.2, depth: 2.2 },
-      { x: -5.0, y: 6.8, yLeft: 7.4, yRight: 6.2, width: 9.6, depth: 2.2 },
-      { x: 2.5, y: 8.6, width: 10.6, depth: 2.2 },
+      { x: -6.2, y: 1.6, width: 7.6, depth: 2.2 },
+      { x: 6.2, y: 1.6, width: 7.6, depth: 2.2 },
+      { x: 0, y: 4.45, width: 11.4, depth: 2.2 },
+      { x: -6.4, y: 6.2, width: 6.4, depth: 2.2 },
+      { x: 6.4, y: 6.2, width: 6.4, depth: 2.2 },
+      { x: 0, y: 8.0, width: 8.8, depth: 2.2 },
     ],
     spawns: [
       { x: -6.0, y: 0, type: 'red', dir: 1 },
       { x: 6.0, y: 0, type: 'blue', dir: -1 },
-      { x: 4.0, y: 1.9, type: 'ninja', dir: -1 },
-      { x: -5.6, y: 3.6, type: 'blue', dir: 1 },
-      { x: 4.2, y: 5.2, type: 'red', dir: -1 },
-      { x: -5.0, y: 7.0, type: 'flame', dir: 1 },
-      { x: 2.5, y: 8.6, type: 'blue', dir: -1 },
+      { x: -6.2, y: 1.6, type: 'red', dir: 1 },
+      { x: 6.2, y: 1.6, type: 'ninja', dir: -1 },
+      { x: 0, y: 4.45, type: 'flame', dir: 1 },
+      { x: -6.4, y: 6.2, type: 'blue', dir: 1 },
+      { x: 6.4, y: 6.2, type: 'pyroDrop', dir: -1 },
+      { x: 0, y: 8.0, type: 'armored', dir: -1 },
     ],
   },
   {
-    name: 'Colina del Viento',
-    theme: 'ice',
+    name: 'Dunas Quebradas',
+    theme: 'desert',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
-      { x: 0, y: 1.6, width: 15.6, depth: 2.2 },
-      { x: -6.4, y: 3.4, yLeft: 4.0, yRight: 2.8, width: 7.6, depth: 2.2 },
-      { x: 6.4, y: 3.4, yLeft: 2.8, yRight: 4.0, width: 7.6, depth: 2.2 },
-      { x: 0, y: 5.3, width: 9.6, depth: 2.2 },
-      { x: -6.2, y: 7.0, width: 6.4, depth: 2.2 },
-      { x: 6.2, y: 7.0, width: 6.4, depth: 2.2 },
-      { x: 0, y: 8.8, width: 8.0, depth: 2.2 },
+      { x: 0, y: 1.65, width: 13.8, depth: 2.2 },
+      { x: -7.0, y: 3.4, yLeft: 4.0, yRight: 2.8, width: 6.2, depth: 2.2 },
+      { x: 7.0, y: 3.4, yLeft: 2.8, yRight: 4.0, width: 6.2, depth: 2.2 },
+      { x: 0, y: 5.3, width: 8.2, depth: 2.2 },
+      { x: -6.8, y: 7.0, width: 5.4, depth: 2.2 },
+      { x: 6.8, y: 7.0, width: 5.4, depth: 2.2 },
+      { x: 0, y: 8.7, width: 7.4, depth: 2.2 },
     ],
     spawns: [
-      { x: -7.5, y: 0, type: 'red', dir: 1 },
-      { x: 7.5, y: 0, type: 'ninja', dir: -1 },
-      { x: -3.5, y: 1.6, type: 'blue', dir: 1 },
-      { x: 3.5, y: 1.6, type: 'blue', dir: -1 },
-      { x: -6.4, y: 3.6, type: 'flame', dir: 1 },
-      { x: 6.4, y: 3.6, type: 'flame', dir: -1 },
-      { x: 0, y: 5.3, type: 'blue', dir: 1 },
-      { x: 0, y: 8.8, type: 'red', dir: -1 },
+      { x: -7.5, y: 0, type: 'ninja', dir: 1 },
+      { x: 7.5, y: 0, type: 'monkey', dir: -1 },
+      { x: -3.5, y: 1.65, type: 'blue', dir: 1 },
+      { x: 3.5, y: 1.65, type: 'flame', dir: -1 },
+      { x: -7.0, y: 3.6, type: 'flame', dir: 1 },
+      { x: 7.0, y: 3.6, type: 'ninja', dir: -1 },
+      { x: 0, y: 5.3, type: 'armored', dir: 1 },
+      { x: 0, y: 8.7, type: 'pyroDrop', dir: -1 },
     ],
   },
   {
-    name: 'Patio Clásico',
-    theme: 'ice',
-    chapterTitle: 'Capítulo 2 · Los Pisos de Hielo',
+    name: 'Altar del Escarabajo',
+    theme: 'desert',
+    chapterTitle: 'Enemigo Secundario · Demonio Ígneo',
     storyText:
-      '¡Atención! Han aparecido Ninjas Negros veloces que embisten en su piso y Monos Azules capaces de convertirse en tornados mortales. Si derrotas a todos los enemigos de un nivel en un solo lanzamiento, ¡lloverán 11 billetes de 1,000 puntos!',
+      '¡Peligro en el Nivel 6! Aparece el primer Guardián Ígneo de 2 vidas: es inmune a tus disparos normales y dispara 4 bolas de fuego en 4 ejes. ¡Lánzale enemigos encerrados para derrotarlo!',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
-      { x: -5.5, y: 1.65, width: 8.2, depth: 2.2 },
-      { x: 5.5, y: 1.65, width: 8.2, depth: 2.2 },
-      { x: 0, y: 3.3, width: 9.8, depth: 2.2 },
-      { x: -7.8, y: 4.8, width: 4.6, depth: 2.2 },
-      { x: 7.8, y: 4.8, width: 4.6, depth: 2.2 },
-      { x: -4.5, y: 6.4, width: 7.2, depth: 2.2 },
-      { x: 4.5, y: 6.4, width: 7.2, depth: 2.2 },
-      { x: 0, y: 8.1, width: 9.2, depth: 2.2 },
-    ],
-    spawns: [
-      { x: -6.8, y: 0, type: 'red', dir: 1 },
-      { x: 6.8, y: 0, type: 'ninja', dir: -1 },
-      { x: -5.5, y: 1.65, type: 'red', dir: 1 },
-      { x: 5.5, y: 1.65, type: 'blue', dir: -1 },
-      { x: 0, y: 3.3, type: 'flame', dir: 1 },
-      { x: -4.5, y: 6.4, type: 'blue', dir: 1 },
-      { x: 4.5, y: 6.4, type: 'red', dir: -1 },
-      { x: 0, y: 8.1, type: 'pyroDrop', dir: 1 },
-    ],
-  },
-  {
-    name: 'Torres Gemelas',
-    theme: 'ice',
-    platforms: [
-      { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
-      { x: -7.2, y: 1.65, width: 5.6, depth: 2.2 },
-      { x: 7.2, y: 1.65, width: 5.6, depth: 2.2 },
-      { x: 0, y: 1.65, width: 5.4, depth: 2.2 },
-      { x: -4.2, y: 3.4, width: 6.8, depth: 2.2 },
-      { x: 4.2, y: 3.4, width: 6.8, depth: 2.2 },
-      { x: -7.8, y: 5.1, width: 4.8, depth: 2.2 },
-      { x: 7.8, y: 5.1, width: 4.8, depth: 2.2 },
-      { x: 0, y: 5.1, width: 6.8, depth: 2.2 },
-      { x: -4.6, y: 6.9, width: 5.8, depth: 2.2 },
-      { x: 4.6, y: 6.9, width: 5.8, depth: 2.2 },
-      { x: 0, y: 8.6, width: 7.2, depth: 2.2 },
+      { x: -6.2, y: 1.65, width: 7.4, depth: 2.2 },
+      { x: 6.2, y: 1.65, width: 7.4, depth: 2.2 },
+      { x: 0, y: 3.3, width: 10.6, depth: 2.2 },
+      { x: -7.4, y: 5.0, width: 4.8, depth: 2.2 },
+      { x: 7.4, y: 5.0, width: 4.8, depth: 2.2 },
+      { x: -4.2, y: 6.7, width: 6.4, depth: 2.2 },
+      { x: 4.2, y: 6.7, width: 6.4, depth: 2.2 },
+      { x: 0, y: 8.4, width: 7.6, depth: 2.2 },
     ],
     spawns: [
       { x: -7.2, y: 0, type: 'red', dir: 1 },
-      { x: 7.2, y: 0, type: 'monkey', dir: -1 },
-      { x: -7.2, y: 1.65, type: 'red', dir: 1 },
-      { x: 7.2, y: 1.65, type: 'ninja', dir: -1 },
-      { x: -4.2, y: 3.4, type: 'flame', dir: 1 },
-      { x: 4.2, y: 3.4, type: 'blue', dir: -1 },
-      { x: 0, y: 5.1, type: 'armored', dir: 1 },
-      { x: 0, y: 8.6, type: 'pyroDrop', dir: -1 },
+      { x: 7.2, y: 0, type: 'blue', dir: -1 },
+      { x: -6.2, y: 1.65, type: 'ninja', dir: 1 },
+      { x: 6.2, y: 1.65, type: 'blue', dir: -1 },
+      { x: 0, y: 3.3, type: 'quadFire', dir: 1 },
+      { x: -4.2, y: 6.7, type: 'flame', dir: 1 },
+      { x: 4.2, y: 6.7, type: 'monkey', dir: -1 },
+      { x: 0, y: 8.4, type: 'pyroDrop', dir: -1 },
     ],
   },
   {
-    name: 'Pirámide Boreal',
-    theme: 'ice',
+    name: 'Torres del Espejismo',
+    theme: 'desert',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
-      { x: 0, y: 1.65, width: 16.4, depth: 2.2 },
-      { x: -5.4, y: 3.4, width: 6.6, depth: 2.2 },
-      { x: 5.4, y: 3.4, width: 6.6, depth: 2.2 },
-      { x: 0, y: 5.1, width: 10.2, depth: 2.2 },
-      { x: -7.6, y: 6.6, width: 4.2, depth: 2.2 },
-      { x: 7.6, y: 6.6, width: 4.2, depth: 2.2 },
-      { x: 0, y: 8.3, width: 6.8, depth: 2.2 },
+      { x: 0, y: 1.65, width: 11.0, depth: 2.2 },
+      { x: -6.8, y: 4.45, width: 6.0, depth: 2.2 },
+      { x: 6.8, y: 4.45, width: 6.0, depth: 2.2 },
+      { x: 0, y: 6.2, width: 8.6, depth: 2.2 },
+      { x: -6.4, y: 8.0, width: 5.6, depth: 2.2 },
+      { x: 6.4, y: 8.0, width: 5.6, depth: 2.2 },
     ],
     spawns: [
-      { x: -7.0, y: 0, type: 'ninja', dir: 1 },
-      { x: 7.0, y: 0, type: 'red', dir: -1 },
-      { x: -4.5, y: 1.65, type: 'blue', dir: 1 },
-      { x: 4.5, y: 1.65, type: 'monkey', dir: -1 },
-      { x: -5.4, y: 3.4, type: 'flame', dir: 1 },
-      { x: 5.4, y: 3.4, type: 'flame', dir: -1 },
-      { x: 0, y: 5.1, type: 'armored', dir: 1 },
-      { x: 0, y: 8.3, type: 'pyroDrop', dir: -1 },
+      { x: -7.4, y: 0, type: 'ninja', dir: 1 },
+      { x: 7.4, y: 0, type: 'monkey', dir: -1 },
+      { x: -3.0, y: 1.65, type: 'blue', dir: 1 },
+      { x: 3.0, y: 1.65, type: 'red', dir: -1 },
+      { x: -6.8, y: 4.45, type: 'flame', dir: 1 },
+      { x: 6.8, y: 4.45, type: 'armored', dir: -1 },
+      { x: 0, y: 6.2, type: 'ninja', dir: 1 },
+      { x: -6.4, y: 8.0, type: 'pyroDrop', dir: 1 },
+      { x: 6.4, y: 8.0, type: 'pyroDrop', dir: -1 },
     ],
   },
   {
-    name: 'Embudo del Glaciar',
-    theme: 'ice',
+    name: 'Cañón del Chacal',
+    theme: 'desert',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
-      { x: -6.0, y: 1.85, yLeft: 2.4, yRight: 1.3, width: 8.8, depth: 2.2 },
-      { x: 6.0, y: 1.85, yLeft: 1.3, yRight: 2.4, width: 8.8, depth: 2.2 },
-      { x: 0, y: 3.6, width: 7.4, depth: 2.2 },
-      { x: -5.8, y: 5.4, yLeft: 6.0, yRight: 4.8, width: 8.6, depth: 2.2 },
-      { x: 5.8, y: 5.4, yLeft: 4.8, yRight: 6.0, width: 8.6, depth: 2.2 },
-      { x: 0, y: 7.2, width: 8.2, depth: 2.2 },
-      { x: 0, y: 8.9, width: 5.4, depth: 2.2 },
+      { x: -7.0, y: 1.65, width: 5.4, depth: 2.2 },
+      { x: 7.0, y: 1.65, width: 5.4, depth: 2.2 },
+      { x: -2.6, y: 3.3, width: 6.2, depth: 2.2 },
+      { x: 5.2, y: 4.4, width: 5.8, depth: 2.2 },
+      { x: -6.6, y: 5.4, width: 5.4, depth: 2.2 },
+      { x: 0, y: 6.8, width: 8.4, depth: 2.2 },
+      { x: -6.6, y: 8.4, width: 4.8, depth: 2.2 },
+      { x: 6.6, y: 8.4, width: 4.8, depth: 2.2 },
     ],
     spawns: [
-      { x: -6.2, y: 0, type: 'monkey', dir: 1 },
-      { x: 6.2, y: 0, type: 'blue', dir: -1 },
-      { x: -6.0, y: 2.0, type: 'ninja', dir: 1 },
-      { x: 6.0, y: 2.0, type: 'armored', dir: -1 },
-      { x: 0, y: 3.6, type: 'flame', dir: 1 },
-      { x: -5.8, y: 5.6, type: 'pyroDrop', dir: 1 },
-      { x: 5.8, y: 5.6, type: 'pyroDrop', dir: -1 },
-      { x: 0, y: 8.9, type: 'blue', dir: 1 },
+      { x: -6.5, y: 0, type: 'ninja', dir: 1 },
+      { x: 6.5, y: 0, type: 'monkey', dir: -1 },
+      { x: -7.0, y: 1.65, type: 'flame', dir: 1 },
+      { x: 7.0, y: 1.65, type: 'armored', dir: -1 },
+      { x: -2.6, y: 3.3, type: 'ninja', dir: 1 },
+      { x: 5.2, y: 4.4, type: 'monkey', dir: -1 },
+      { x: 0, y: 6.8, type: 'armored', dir: 1 },
+      { x: -6.6, y: 8.4, type: 'pyroDrop', dir: 1 },
+      { x: 6.6, y: 8.4, type: 'pyroDrop', dir: -1 },
     ],
   },
   {
-    name: 'Antesala Ardiente',
-    theme: 'ice',
+    name: 'Obelisco Roto',
+    theme: 'desert',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
-      { x: -4.2, y: 1.65, width: 10.2, depth: 2.2 },
-      { x: 6.8, y: 1.65, width: 5.4, depth: 2.2 },
-      { x: 4.2, y: 3.4, width: 10.2, depth: 2.2 },
-      { x: -6.8, y: 3.4, width: 5.4, depth: 2.2 },
-      { x: -4.2, y: 5.1, width: 10.2, depth: 2.2 },
-      { x: 6.8, y: 5.1, width: 5.4, depth: 2.2 },
-      { x: 0, y: 6.9, width: 12.6, depth: 2.2 },
-      { x: 0, y: 8.6, width: 6.8, depth: 2.2 },
+      { x: -5.4, y: 1.75, yLeft: 2.2, yRight: 1.3, width: 7.6, depth: 2.2 },
+      { x: 5.4, y: 1.75, yLeft: 1.3, yRight: 2.2, width: 7.6, depth: 2.2 },
+      { x: 0, y: 4.65, width: 10.6, depth: 2.2 },
+      { x: -6.8, y: 6.35, width: 5.8, depth: 2.2 },
+      { x: 6.8, y: 6.35, width: 5.8, depth: 2.2 },
+      { x: 0, y: 8.15, width: 7.6, depth: 2.2 },
     ],
     spawns: [
-      { x: -7.0, y: 0, type: 'ninja', dir: 1 },
-      { x: 7.0, y: 0, type: 'monkey', dir: -1 },
-      { x: -4.2, y: 1.65, type: 'flame', dir: 1 },
-      { x: 4.2, y: 3.4, type: 'armored', dir: -1 },
-      { x: -6.8, y: 3.4, type: 'ninja', dir: 1 },
-      { x: -4.2, y: 5.1, type: 'flame', dir: 1 },
-      { x: 6.8, y: 5.1, type: 'pyroDrop', dir: -1 },
-      { x: 0, y: 8.6, type: 'pyroDrop', dir: 1 },
+      { x: -6.8, y: 0, type: 'monkey', dir: 1 },
+      { x: 6.8, y: 0, type: 'blue', dir: -1 },
+      { x: -5.4, y: 1.85, type: 'ninja', dir: 1 },
+      { x: 5.4, y: 1.85, type: 'red', dir: -1 },
+      { x: 0, y: 4.65, type: 'armored', dir: 1 },
+      { x: -6.8, y: 6.35, type: 'flame', dir: 1 },
+      { x: 6.8, y: 6.35, type: 'flame', dir: -1 },
+      { x: 0, y: 8.15, type: 'pyroDrop', dir: 1 },
+    ],
+  },
+  // NIVEL 10: TORRE DE ASCENSO VERTICAL CONTRA RELOJ (ANTES DEL JEFE 1)
+  {
+    name: 'Gran Pirámide Dorada · Ascenso',
+    theme: 'desert',
+    chapterTitle: 'Ascenso a la Fortaleza de Ignis',
+    storyText:
+      '¡Fuego vivo y lava fundida ascienden desde el fondo quemando todo a su paso! Escala piso a piso por la Gran Pirámide, baja cuando lo necesites sin tocar la lava y derrota a los guardianes de la cima.',
+    isTowerClimb: true,
+    towerScrollSpeed: 1.08,
+    towerTopY: 28.8,
+    towerCeilingY: 38.0,
+    platforms: [
+      { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
+      { x: -5.6, y: 1.6, width: 7.0, depth: 2.2 },
+      { x: 6.0, y: 1.6, width: 6.2, depth: 2.2 },
+      { x: 0.4, y: 3.2, width: 7.4, depth: 2.2 },
+      { x: -6.8, y: 4.8, yLeft: 5.2, yRight: 4.4, width: 6.2, depth: 2.2 },
+      { x: 6.8, y: 4.8, yLeft: 4.4, yRight: 5.2, width: 6.2, depth: 2.2 },
+      { x: -1.8, y: 6.4, width: 4.8, depth: 2.2 },
+      { x: 4.4, y: 6.4, width: 4.4, depth: 2.2 },
+      { x: -7.2, y: 8.0, width: 4.8, depth: 2.2 },
+      { x: 7.2, y: 8.0, width: 4.8, depth: 2.2 },
+      { x: 0, y: 9.6, width: 8.8, depth: 2.2 },
+      { x: -6.2, y: 11.2, width: 5.8, depth: 2.2 },
+      { x: 6.2, y: 11.2, width: 5.8, depth: 2.2 },
+      { x: -0.4, y: 12.8, yLeft: 12.4, yRight: 13.2, width: 7.4, depth: 2.2 },
+      { x: -7.4, y: 14.4, width: 4.6, depth: 2.2 },
+      { x: 7.4, y: 14.4, width: 4.6, depth: 2.2 },
+      { x: -2.4, y: 16.0, width: 5.0, depth: 2.2 },
+      { x: 3.6, y: 16.0, width: 4.8, depth: 2.2 },
+      { x: 0, y: 17.6, width: 8.0, depth: 2.2 },
+      { x: -6.8, y: 19.2, yLeft: 19.6, yRight: 18.8, width: 5.8, depth: 2.2 },
+      { x: 6.8, y: 19.2, yLeft: 18.8, yRight: 19.6, width: 5.8, depth: 2.2 },
+      { x: 0, y: 20.8, width: 6.8, depth: 2.2 },
+      { x: -6.6, y: 22.4, width: 5.0, depth: 2.2 },
+      { x: 6.6, y: 22.4, width: 5.0, depth: 2.2 },
+      { x: -2.0, y: 24.0, width: 4.6, depth: 2.2 },
+      { x: 4.6, y: 24.0, width: 4.6, depth: 2.2 },
+      { x: -7.0, y: 25.6, width: 5.0, depth: 2.2 },
+      { x: 7.0, y: 25.6, width: 5.0, depth: 2.2 },
+      { x: 0, y: 27.2, width: 8.2, depth: 2.2 },
+      // Cámara de la cima
+      { x: 0, y: 28.8, width: 20.8, depth: 2.6, isFloor: true },
+      { x: -6.4, y: 30.4, width: 6.0, depth: 2.2 },
+      { x: 6.4, y: 30.4, width: 6.0, depth: 2.2 },
+      { x: 0, y: 32.0, width: 8.2, depth: 2.2 },
+      { x: -5.8, y: 33.6, width: 5.0, depth: 2.2 },
+      { x: 5.8, y: 33.6, width: 5.0, depth: 2.2 },
+    ],
+    spawns: [
+      { x: -5.6, y: 1.6, type: 'red', dir: 1 },
+      { x: 6.0, y: 1.6, type: 'blue', dir: -1 },
+      { x: -6.8, y: 4.9, type: 'ninja', dir: 1 },
+      { x: 6.8, y: 4.9, type: 'flame', dir: -1 },
+      { x: -7.2, y: 8.0, type: 'monkey', dir: 1 },
+      { x: 7.2, y: 8.0, type: 'ninja', dir: -1 },
+      { x: -6.2, y: 11.2, type: 'armored', dir: 1 },
+      { x: 6.2, y: 11.2, type: 'blue', dir: -1 },
+      { x: -7.4, y: 14.4, type: 'pyroDrop', dir: 1 },
+      { x: 7.4, y: 14.4, type: 'ninja', dir: -1 },
+      { x: 0, y: 17.6, type: 'monkey', dir: 1 },
+      { x: 6.8, y: 19.3, type: 'flame', dir: -1 },
+      { x: 0, y: 20.8, type: 'armored', dir: -1 },
+      { x: -2.0, y: 24.0, type: 'ninja', dir: 1 },
+      { x: 4.6, y: 24.0, type: 'pyroDrop', dir: -1 },
+      // Guardianes de la cámara final
+      { x: -6.5, y: 28.8, type: 'ninja', dir: 1 },
+      { x: 6.5, y: 28.8, type: 'monkey', dir: -1 },
+      { x: -6.4, y: 30.4, type: 'armored', dir: 1 },
+      { x: 6.4, y: 30.4, type: 'flame', dir: -1 },
+      { x: 0, y: 32.0, type: 'pyroDrop', dir: 1 },
     ],
   },
   // NIVEL 11: JEFE 1
   {
     name: 'Fortaleza de Ignis',
-    theme: 'ice',
+    theme: 'desert',
     chapterTitle: 'Jefe 1 · Ignis, Rey Demonio',
     storyText:
-      '¡Primer Gran Jefe en el piso 11! Ignis es inmune a tus disparos directos: encierra a sus súbditos y lánzalos contra él. Al derrotarlo caerá rendido 33 segundos: ¡ataca con Espacio para farmear puntos!',
+      '¡Primer Gran Jefe en el piso 11! Ignis custodia el corazón del Desierto Dorado. Encierra a sus súbditos y lánzalos contra él. Al derrotarlo caerá rendido 33 segundos para farmear puntos.',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
       { x: -6.2, y: 1.9, yLeft: 2.5, yRight: 1.3, width: 7.8, depth: 2.2 },
@@ -1340,14 +1462,14 @@ const LEVELS: LevelDef[] = [
   },
 
   // ==========================================================================
-  // ACTO 2: NIVELES 12–21 (10 NUEVOS NIVELES) + JEFE 2 (NV. 22)
+  // ISLA 2: JUNGLA ESMERALDA (NIVELES 12–21 + JEFE 2 EN NV. 22)
   // ==========================================================================
   {
-    name: 'Coliseo Inclinado',
-    theme: 'volcano',
-    chapterTitle: 'Isla 2 · Tierras Volcánicas de Obsidiana',
+    name: 'Puertas de la Selva',
+    theme: 'jungle',
+    chapterTitle: 'Isla 2 · Jungla Esmeralda',
     storyText:
-      '¡Has vencido a Ignis y desembarcado en la Isla Volcánica! Los cielos arden entre ríos de magma, Ninjas Negros y Monos Tornado mientras asciendes hacia Vortex.',
+      '¡Ignis cayó y desembarcas en la Jungla Esmeralda! Templos antiguos cubiertos de lianas y changos amarillos que escupen llamaradas en 4 ejes te aguardan camino a Vortex.',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
       { x: 0, y: 1.65, width: 9.6, depth: 2.2 },
@@ -1360,41 +1482,42 @@ const LEVELS: LevelDef[] = [
     ],
     spawns: [
       { x: -7.5, y: 0, type: 'ninja', dir: 1 },
-      { x: 7.5, y: 0, type: 'blue', dir: -1 },
-      { x: -2.5, y: 1.65, type: 'flame', dir: 1 },
+      { x: 7.5, y: 0, type: 'monkey', dir: -1 },
+      { x: -2.5, y: 1.65, type: 'yellowMonkey', dir: 1 },
       { x: 2.5, y: 1.65, type: 'flame', dir: -1 },
       { x: 0, y: 4.7, type: 'armored', dir: 1 },
       { x: -6.5, y: 6.4, type: 'pyroDrop', dir: 1 },
-      { x: 6.5, y: 6.4, type: 'pyroDrop', dir: -1 },
+      { x: 6.5, y: 6.4, type: 'yellowMonkey', dir: -1 },
       { x: 0, y: 8.2, type: 'monkey', dir: 1 },
     ],
   },
   {
-    name: 'Espiral de Cristal',
-    theme: 'volcano',
+    name: 'Copa Inalcanzable',
+    theme: 'jungle',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
-      { x: -4.2, y: 1.85, yLeft: 2.4, yRight: 1.3, width: 11.2, depth: 2.2 },
-      { x: 5.6, y: 3.2, width: 6.4, depth: 2.2 },
-      { x: 3.6, y: 4.8, yLeft: 4.2, yRight: 5.4, width: 11.4, depth: 2.2 },
-      { x: -6.0, y: 5.8, width: 6.2, depth: 2.2 },
-      { x: -2.2, y: 7.4, yLeft: 8.0, yRight: 6.8, width: 12.2, depth: 2.2 },
-      { x: 6.8, y: 8.6, width: 5.4, depth: 2.2 },
+      { x: -6.4, y: 1.65, width: 6.6, depth: 2.2 },
+      { x: 6.4, y: 1.65, width: 6.6, depth: 2.2 },
+      { x: 0, y: 3.3, width: 10.6, depth: 2.2 },
+      { x: 0, y: 6.15, width: 11.4, depth: 2.2 },
+      { x: -6.4, y: 7.9, width: 5.8, depth: 2.2 },
+      { x: 6.4, y: 7.9, width: 5.8, depth: 2.2 },
     ],
     spawns: [
-      { x: -5.5, y: 0, type: 'monkey', dir: 1 },
-      { x: 5.5, y: 0, type: 'red', dir: -1 },
-      { x: -4.2, y: 2.0, type: 'ninja', dir: 1 },
-      { x: 5.6, y: 3.2, type: 'armored', dir: -1 },
-      { x: 3.6, y: 4.9, type: 'flame', dir: -1 },
-      { x: -6.0, y: 5.8, type: 'pyroDrop', dir: 1 },
-      { x: -2.2, y: 7.5, type: 'blue', dir: 1 },
-      { x: 6.8, y: 8.6, type: 'pyroDrop', dir: -1 },
+      { x: -6.5, y: 0, type: 'monkey', dir: 1 },
+      { x: 6.5, y: 0, type: 'blue', dir: -1 },
+      { x: -6.4, y: 1.65, type: 'ninja', dir: 1 },
+      { x: 6.4, y: 1.65, type: 'armored', dir: -1 },
+      { x: -2.8, y: 3.3, type: 'yellowMonkey', dir: 1 },
+      { x: 2.8, y: 3.3, type: 'flame', dir: -1 },
+      { x: 0, y: 6.15, type: 'yellowMonkey', dir: 1 },
+      { x: -6.4, y: 7.9, type: 'pyroDrop', dir: 1 },
+      { x: 6.4, y: 7.9, type: 'pyroDrop', dir: -1 },
     ],
   },
   {
-    name: 'Catedral Tejado',
-    theme: 'volcano',
+    name: 'Ruinas del Jaguar',
+    theme: 'jungle',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
       { x: -4.8, y: 2.0, yLeft: 1.3, yRight: 2.7, width: 9.0, depth: 2.2 },
@@ -1409,119 +1532,121 @@ const LEVELS: LevelDef[] = [
     spawns: [
       { x: -6.5, y: 0, type: 'ninja', dir: 1 },
       { x: 6.5, y: 0, type: 'ninja', dir: -1 },
-      { x: -4.8, y: 2.1, type: 'blue', dir: 1 },
+      { x: -4.8, y: 2.1, type: 'yellowMonkey', dir: 1 },
       { x: 4.8, y: 2.1, type: 'monkey', dir: -1 },
       { x: -8.0, y: 4.0, type: 'flame', dir: 1 },
       { x: 8.0, y: 4.0, type: 'flame', dir: -1 },
       { x: -3.6, y: 5.9, type: 'armored', dir: 1 },
+      { x: 3.6, y: 5.9, type: 'yellowMonkey', dir: -1 },
       { x: 0, y: 7.9, type: 'pyroDrop', dir: -1 },
     ],
   },
   {
-    name: 'Cascada Congelada',
-    theme: 'volcano',
+    name: 'Santuario Suspendido',
+    theme: 'jungle',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
-      { x: -6.0, y: 1.65, width: 7.4, depth: 2.2 },
-      { x: 6.0, y: 1.65, width: 7.4, depth: 2.2 },
-      { x: 0, y: 3.3, width: 14.4, depth: 2.2 },
-      { x: -6.2, y: 5.0, width: 7.2, depth: 2.2 },
-      { x: 6.2, y: 5.0, width: 7.2, depth: 2.2 },
-      { x: 0, y: 6.7, width: 12.0, depth: 2.2 },
-      { x: 0, y: 8.4, width: 6.6, depth: 2.2 },
+      { x: 0, y: 2.75, width: 12.8, depth: 2.2 },
+      { x: -6.4, y: 4.45, width: 6.8, depth: 2.2 },
+      { x: 6.4, y: 4.45, width: 6.8, depth: 2.2 },
+      { x: 0, y: 6.2, width: 10.2, depth: 2.2 },
+      { x: -6.8, y: 8.0, width: 5.2, depth: 2.2 },
+      { x: 6.8, y: 8.0, width: 5.2, depth: 2.2 },
     ],
     spawns: [
-      { x: -6.0, y: 0, type: 'monkey', dir: 1 },
-      { x: 6.0, y: 0, type: 'blue', dir: -1 },
-      { x: -6.0, y: 1.65, type: 'ninja', dir: 1 },
-      { x: 6.0, y: 1.65, type: 'red', dir: -1 },
-      { x: -4.2, y: 3.3, type: 'flame', dir: 1 },
-      { x: 4.2, y: 3.3, type: 'flame', dir: -1 },
-      { x: -6.2, y: 5.0, type: 'armored', dir: 1 },
-      { x: 6.2, y: 5.0, type: 'armored', dir: -1 },
-      { x: 0, y: 8.4, type: 'pyroDrop', dir: 1 },
+      { x: -7.2, y: 0, type: 'red', dir: 1 },
+      { x: 0, y: 0, type: 'ninja', dir: 1 },
+      { x: 7.2, y: 0, type: 'yellowMonkey', dir: -1 },
+      { x: -3.0, y: 2.75, type: 'monkey', dir: 1 },
+      { x: 3.0, y: 2.75, type: 'flame', dir: -1 },
+      { x: -6.4, y: 4.45, type: 'yellowMonkey', dir: 1 },
+      { x: 6.4, y: 4.45, type: 'armored', dir: -1 },
+      { x: -6.8, y: 8.0, type: 'pyroDrop', dir: 1 },
+      { x: 6.8, y: 8.0, type: 'pyroDrop', dir: -1 },
     ],
   },
   {
-    name: 'Reloj de Arena',
-    theme: 'volcano',
+    name: 'Laberinto de Lianas',
+    theme: 'jungle',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
-      { x: 0, y: 1.65, width: 14.8, depth: 2.2 },
-      { x: -5.4, y: 3.3, width: 6.8, depth: 2.2 },
-      { x: 5.4, y: 3.3, width: 6.8, depth: 2.2 },
-      { x: 0, y: 4.9, width: 5.4, depth: 2.2 },
-      { x: -5.4, y: 6.5, width: 6.8, depth: 2.2 },
-      { x: 5.4, y: 6.5, width: 6.8, depth: 2.2 },
-      { x: 0, y: 8.2, width: 13.4, depth: 2.2 },
+      { x: -6.8, y: 1.65, width: 5.6, depth: 2.2 },
+      { x: 0, y: 1.65, width: 4.8, depth: 2.2 },
+      { x: 6.8, y: 1.65, width: 5.6, depth: 2.2 },
+      { x: -4.4, y: 3.35, width: 6.2, depth: 2.2 },
+      { x: 4.4, y: 3.35, width: 6.2, depth: 2.2 },
+      { x: 0, y: 5.0, width: 6.4, depth: 2.2 },
+      { x: -6.8, y: 6.65, width: 5.8, depth: 2.2 },
+      { x: 6.8, y: 6.65, width: 5.8, depth: 2.2 },
+      { x: 0, y: 8.3, width: 10.8, depth: 2.2 },
     ],
     spawns: [
       { x: -7.5, y: 0, type: 'ninja', dir: 1 },
-      { x: 7.5, y: 0, type: 'ninja', dir: -1 },
+      { x: 7.5, y: 0, type: 'yellowMonkey', dir: -1 },
       { x: 0, y: 1.65, type: 'monkey', dir: 1 },
-      { x: -5.4, y: 3.3, type: 'blue', dir: 1 },
-      { x: 5.4, y: 3.3, type: 'blue', dir: -1 },
-      { x: -5.4, y: 6.5, type: 'flame', dir: 1 },
-      { x: 5.4, y: 6.5, type: 'flame', dir: -1 },
-      { x: -3.2, y: 8.2, type: 'pyroDrop', dir: 1 },
-      { x: 3.2, y: 8.2, type: 'pyroDrop', dir: -1 },
+      { x: -4.4, y: 3.35, type: 'flame', dir: 1 },
+      { x: 4.4, y: 3.35, type: 'yellowMonkey', dir: -1 },
+      { x: 0, y: 5.0, type: 'armored', dir: 1 },
+      { x: -6.8, y: 6.65, type: 'monkey', dir: 1 },
+      { x: 6.8, y: 6.65, type: 'monkey', dir: -1 },
+      { x: 0, y: 8.3, type: 'pyroDrop', dir: 1 },
     ],
   },
   {
-    name: 'Puentes Colgantes',
-    theme: 'volcano',
+    name: 'Trono del Guardián Ígneo',
+    theme: 'jungle',
+    chapterTitle: 'Segundo Enemigo Secundario · Nivel 17',
+    storyText:
+      '¡Emboscada en el Templo de la Selva! El segundo Guardián Ígneo de 2 vidas protege el santuario con descargas de 4 bolas de fuego en 4 ejes. ¡Golpéalo dos veces lanzando enemigos!',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
-      { x: -6.8, y: 1.8, yLeft: 2.2, yRight: 1.4, width: 6.8, depth: 2.2 },
-      { x: 0, y: 2.2, width: 5.2, depth: 2.2 },
-      { x: 6.8, y: 1.8, yLeft: 1.4, yRight: 2.2, width: 6.8, depth: 2.2 },
-      { x: -3.6, y: 3.9, width: 6.0, depth: 2.2 },
-      { x: 3.6, y: 3.9, width: 6.0, depth: 2.2 },
-      { x: -7.6, y: 5.6, width: 5.2, depth: 2.2 },
-      { x: 0, y: 5.6, width: 5.2, depth: 2.2 },
-      { x: 7.6, y: 5.6, width: 5.2, depth: 2.2 },
-      { x: 0, y: 7.5, yLeft: 7.1, yRight: 7.9, width: 12.2, depth: 2.2 },
+      { x: -6.8, y: 1.7, yLeft: 2.1, yRight: 1.3, width: 6.8, depth: 2.2 },
+      { x: 0, y: 2.1, width: 5.2, depth: 2.2 },
+      { x: 6.8, y: 1.7, yLeft: 1.3, yRight: 2.1, width: 6.8, depth: 2.2 },
+      { x: -4.0, y: 3.7, width: 6.0, depth: 2.2 },
+      { x: 4.0, y: 3.7, width: 6.0, depth: 2.2 },
+      { x: 0, y: 5.4, width: 9.8, depth: 2.2 },
+      { x: -6.8, y: 7.1, width: 5.6, depth: 2.2 },
+      { x: 6.8, y: 7.1, width: 5.6, depth: 2.2 },
     ],
     spawns: [
       { x: -6.5, y: 0, type: 'monkey', dir: 1 },
-      { x: 6.5, y: 0, type: 'monkey', dir: -1 },
-      { x: 0, y: 2.2, type: 'ninja', dir: 1 },
-      { x: -3.6, y: 3.9, type: 'armored', dir: 1 },
-      { x: 3.6, y: 3.9, type: 'armored', dir: -1 },
-      { x: -7.6, y: 5.6, type: 'flame', dir: 1 },
-      { x: 7.6, y: 5.6, type: 'flame', dir: -1 },
-      { x: 0, y: 7.6, type: 'pyroDrop', dir: 1 },
+      { x: 6.5, y: 0, type: 'yellowMonkey', dir: -1 },
+      { x: 0, y: 2.1, type: 'ninja', dir: 1 },
+      { x: -4.0, y: 3.7, type: 'armored', dir: 1 },
+      { x: 4.0, y: 3.7, type: 'ninja', dir: -1 },
+      { x: 0, y: 5.4, type: 'quadFire', dir: -1 },
+      { x: -6.8, y: 7.1, type: 'pyroDrop', dir: 1 },
+      { x: 6.8, y: 7.1, type: 'pyroDrop', dir: -1 },
     ],
   },
   {
-    name: 'Bastión del Relámpago',
-    theme: 'volcano',
+    name: 'Cascada del Abismo',
+    theme: 'jungle',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
-      { x: -6.4, y: 1.65, width: 7.2, depth: 2.2 },
-      { x: 6.4, y: 1.65, width: 7.2, depth: 2.2 },
-      { x: 0, y: 3.2, yLeft: 2.7, yRight: 3.7, width: 9.8, depth: 2.2 },
-      { x: -7.4, y: 4.8, width: 5.0, depth: 2.2 },
-      { x: 7.4, y: 4.8, width: 5.0, depth: 2.2 },
-      { x: 0, y: 6.3, yLeft: 6.8, yRight: 5.8, width: 9.8, depth: 2.2 },
-      { x: -6.0, y: 8.1, width: 6.4, depth: 2.2 },
-      { x: 6.0, y: 8.1, width: 6.4, depth: 2.2 },
+      { x: 0, y: 2.75, width: 11.2, depth: 2.2 },
+      { x: -6.6, y: 4.45, width: 6.4, depth: 2.2 },
+      { x: 6.6, y: 4.45, width: 6.4, depth: 2.2 },
+      { x: 0, y: 7.3, width: 10.6, depth: 2.2 },
+      { x: -6.8, y: 8.85, width: 4.8, depth: 2.2 },
+      { x: 6.8, y: 8.85, width: 4.8, depth: 2.2 },
     ],
     spawns: [
-      { x: -6.5, y: 0, type: 'ninja', dir: 1 },
-      { x: 6.5, y: 0, type: 'red', dir: -1 },
-      { x: -6.4, y: 1.65, type: 'monkey', dir: 1 },
-      { x: 6.4, y: 1.65, type: 'blue', dir: -1 },
-      { x: 0, y: 3.3, type: 'ninja', dir: -1 },
-      { x: -7.4, y: 4.8, type: 'flame', dir: 1 },
-      { x: 7.4, y: 4.8, type: 'flame', dir: -1 },
-      { x: -6.0, y: 8.1, type: 'pyroDrop', dir: 1 },
-      { x: 6.0, y: 8.1, type: 'pyroDrop', dir: -1 },
+      { x: -7.0, y: 0, type: 'red', dir: 1 },
+      { x: 7.0, y: 0, type: 'ninja', dir: -1 },
+      { x: -2.8, y: 2.75, type: 'yellowMonkey', dir: 1 },
+      { x: 2.8, y: 2.75, type: 'blue', dir: -1 },
+      { x: -6.6, y: 4.45, type: 'flame', dir: 1 },
+      { x: 6.6, y: 4.45, type: 'yellowMonkey', dir: -1 },
+      { x: 0, y: 7.3, type: 'monkey', dir: 1 },
+      { x: -6.8, y: 8.85, type: 'pyroDrop', dir: 1 },
+      { x: 6.8, y: 8.85, type: 'pyroDrop', dir: -1 },
     ],
   },
   {
-    name: 'Terrazas de Magma',
-    theme: 'volcano',
+    name: 'Cámara de Esmeralda',
+    theme: 'jungle',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
       { x: 0, y: 1.65, width: 11.4, depth: 2.2 },
@@ -1535,9 +1660,9 @@ const LEVELS: LevelDef[] = [
     spawns: [
       { x: -7.8, y: 0, type: 'flame', dir: 1 },
       { x: 7.8, y: 0, type: 'ninja', dir: -1 },
-      { x: 0, y: 1.65, type: 'monkey', dir: 1 },
+      { x: 0, y: 1.65, type: 'yellowMonkey', dir: 1 },
       { x: -6.8, y: 3.2, type: 'armored', dir: 1 },
-      { x: 6.8, y: 3.2, type: 'armored', dir: -1 },
+      { x: 6.8, y: 3.2, type: 'yellowMonkey', dir: -1 },
       { x: 0, y: 4.8, type: 'monkey', dir: -1 },
       { x: -6.2, y: 6.5, type: 'pyroDrop', dir: 1 },
       { x: 6.2, y: 6.5, type: 'pyroDrop', dir: -1 },
@@ -1545,63 +1670,118 @@ const LEVELS: LevelDef[] = [
     ],
   },
   {
-    name: 'Cámara del Vórtice',
-    theme: 'volcano',
+    name: 'Ziggurat Perdido',
+    theme: 'jungle',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
-      { x: 0, y: 1.65, width: 8.0, depth: 2.2 },
-      { x: -7.6, y: 3.0, width: 5.2, depth: 2.2 },
-      { x: 7.6, y: 3.0, width: 5.2, depth: 2.2 },
-      { x: 0, y: 4.5, width: 9.2, depth: 2.2 },
-      { x: -7.2, y: 6.1, width: 5.6, depth: 2.2 },
-      { x: 7.2, y: 6.1, width: 5.6, depth: 2.2 },
-      { x: 0, y: 7.8, width: 10.6, depth: 2.2 },
+      { x: 0, y: 1.65, width: 9.2, depth: 2.2 },
+      { x: -6.8, y: 3.3, width: 6.2, depth: 2.2 },
+      { x: 6.8, y: 3.3, width: 6.2, depth: 2.2 },
+      { x: -6.8, y: 6.15, width: 5.8, depth: 2.2 },
+      { x: 6.8, y: 6.15, width: 5.8, depth: 2.2 },
+      { x: 0, y: 7.9, width: 10.6, depth: 2.2 },
     ],
     spawns: [
       { x: -7.5, y: 0, type: 'monkey', dir: 1 },
       { x: 7.5, y: 0, type: 'ninja', dir: -1 },
-      { x: -7.6, y: 3.0, type: 'flame', dir: 1 },
-      { x: 7.6, y: 3.0, type: 'flame', dir: -1 },
-      { x: -2.0, y: 4.5, type: 'ninja', dir: 1 },
-      { x: 2.0, y: 4.5, type: 'armored', dir: -1 },
-      { x: -7.2, y: 6.1, type: 'pyroDrop', dir: 1 },
-      { x: 7.2, y: 6.1, type: 'pyroDrop', dir: -1 },
-      { x: 0, y: 7.8, type: 'monkey', dir: 1 },
+      { x: 0, y: 1.65, type: 'yellowMonkey', dir: 1 },
+      { x: -6.8, y: 3.3, type: 'flame', dir: 1 },
+      { x: 6.8, y: 3.3, type: 'armored', dir: -1 },
+      { x: -6.8, y: 6.15, type: 'pyroDrop', dir: 1 },
+      { x: 6.8, y: 6.15, type: 'yellowMonkey', dir: -1 },
+      { x: -2.4, y: 7.9, type: 'monkey', dir: 1 },
+      { x: 2.4, y: 7.9, type: 'ninja', dir: -1 },
     ],
   },
+  // NIVEL 21: TORRE DE ASCENSO VERTICAL CONTRA RELOJ (MÁS ALTA, CAÍDAS DIRECTAS Y PISOS INALCANZABLES)
   {
-    name: 'Antesala del Huracán',
-    theme: 'volcano',
+    name: 'Antesala del Huracán · Abismo de la Selva',
+    theme: 'jungle',
+    chapterTitle: 'Ascenso al Templo de Vortex',
+    storyText:
+      '¡Un cañón vertical mucho más alto y devorado desde abajo por lava ardiente! Hay abismos con caída directa al suelo y terrazas inaccesibles donde deberás congelar un enemigo para trepar antes de que te alcance el fuego.',
+    isTowerClimb: true,
+    towerScrollSpeed: 1.26,
+    towerTopY: 40.0,
+    towerCeilingY: 49.5,
+    towerPuzzleFloors: [
+      { y: 15.45, spawnY: 12.8, x: -1.8, type: 'blue' },
+      { y: 29.45, spawnY: 26.8, x: 1.8, type: 'red' },
+    ],
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
-      { x: -4.6, y: 1.9, yLeft: 1.3, yRight: 2.5, width: 9.2, depth: 2.2 },
-      { x: 4.6, y: 1.9, yLeft: 2.5, yRight: 1.3, width: 9.2, depth: 2.2 },
-      { x: 0, y: 3.6, width: 8.6, depth: 2.2 },
-      { x: -6.8, y: 5.2, yLeft: 5.8, yRight: 4.6, width: 6.6, depth: 2.2 },
-      { x: 6.8, y: 5.2, yLeft: 4.6, yRight: 5.8, width: 6.6, depth: 2.2 },
-      { x: 0, y: 6.9, width: 9.2, depth: 2.2 },
-      { x: -6.2, y: 8.5, width: 5.4, depth: 2.2 },
-      { x: 6.2, y: 8.5, width: 5.4, depth: 2.2 },
+      { x: -7.0, y: 1.6, width: 4.8, depth: 2.2 },
+      { x: 7.0, y: 1.6, width: 4.8, depth: 2.2 },
+      { x: -2.4, y: 3.15, width: 3.8, depth: 2.2 },
+      { x: 2.4, y: 3.15, width: 3.8, depth: 2.2 },
+      { x: 0, y: 4.75, yLeft: 4.35, yRight: 5.15, width: 6.2, depth: 2.2 },
+      // Cañón derecho sobre vacío directo
+      { x: 6.6, y: 6.4, width: 4.4, depth: 2.2 },
+      { x: 1.2, y: 8.0, width: 4.0, depth: 2.2 },
+      { x: -5.4, y: 9.6, yLeft: 10.0, yRight: 9.2, width: 5.2, depth: 2.2 },
+      { x: -7.8, y: 11.2, width: 3.8, depth: 2.2 },
+      // Base de lugar inalcanzable 1 (gap +2.65 hacia 15.45)
+      { x: -1.8, y: 12.8, width: 9.6, depth: 2.2 },
+      { x: 0.2, y: 15.45, width: 7.4, depth: 2.2 },
+      { x: 6.8, y: 17.05, yLeft: 16.65, yRight: 17.45, width: 4.6, depth: 2.2 },
+      { x: 1.6, y: 18.7, width: 3.6, depth: 2.2 },
+      { x: -4.2, y: 20.3, width: 3.6, depth: 2.2 },
+      { x: -8.0, y: 21.9, width: 3.6, depth: 2.2 },
+      { x: -2.4, y: 23.5, yLeft: 23.1, yRight: 23.9, width: 4.6, depth: 2.2 },
+      { x: 3.8, y: 25.2, width: 4.0, depth: 2.2 },
+      // Base de lugar inalcanzable 2 (gap +2.65 hacia 29.45)
+      { x: 1.8, y: 26.8, width: 10.0, depth: 2.2 },
+      { x: -0.4, y: 29.45, width: 7.0, depth: 2.2 },
+      { x: -6.8, y: 31.05, yLeft: 31.45, yRight: 30.65, width: 4.6, depth: 2.2 },
+      { x: -1.6, y: 32.7, width: 3.6, depth: 2.2 },
+      { x: 4.4, y: 34.3, width: 3.8, depth: 2.2 },
+      { x: 7.6, y: 35.9, width: 3.8, depth: 2.2 },
+      { x: 1.8, y: 37.5, yLeft: 37.9, yRight: 37.1, width: 5.0, depth: 2.2 },
+      { x: -4.2, y: 38.9, width: 4.6, depth: 2.2 },
+      // Cámara de la cima
+      { x: 0, y: 40.0, width: 20.8, depth: 2.6, isFloor: true },
+      { x: -6.8, y: 41.6, yLeft: 42.1, yRight: 41.1, width: 6.0, depth: 2.2 },
+      { x: 6.8, y: 41.6, yLeft: 41.1, yRight: 42.1, width: 6.0, depth: 2.2 },
+      { x: 0, y: 43.2, width: 7.8, depth: 2.2 },
+      { x: -5.8, y: 44.8, width: 4.6, depth: 2.2 },
+      { x: 5.8, y: 44.8, width: 4.6, depth: 2.2 },
     ],
     spawns: [
-      { x: -7.0, y: 0, type: 'ninja', dir: 1 },
-      { x: 7.0, y: 0, type: 'monkey', dir: -1 },
-      { x: -4.6, y: 2.0, type: 'armored', dir: 1 },
-      { x: 4.6, y: 2.0, type: 'ninja', dir: -1 },
-      { x: 0, y: 3.6, type: 'flame', dir: 1 },
-      { x: -6.8, y: 5.4, type: 'monkey', dir: 1 },
-      { x: 6.8, y: 5.4, type: 'blue', dir: -1 },
-      { x: 0, y: 6.9, type: 'pyroDrop', dir: 1 },
-      { x: 6.2, y: 8.5, type: 'pyroDrop', dir: -1 },
+      { x: -7.0, y: 1.6, type: 'blue', dir: 1 },
+      { x: 7.0, y: 1.6, type: 'ninja', dir: -1 },
+      { x: 0, y: 4.85, type: 'yellowMonkey', dir: 1 },
+      { x: 6.6, y: 6.4, type: 'flame', dir: -1 },
+      { x: -5.4, y: 9.7, type: 'armored', dir: 1 },
+      { x: -3.2, y: 12.8, type: 'blue', dir: 1 },
+      { x: 0.4, y: 12.8, type: 'ninja', dir: -1 },
+      { x: 0.2, y: 15.45, type: 'yellowMonkey', dir: 1 },
+      { x: 6.8, y: 17.15, type: 'pyroDrop', dir: -1 },
+      { x: -4.2, y: 20.3, type: 'ninja', dir: 1 },
+      { x: -2.4, y: 23.6, type: 'armored', dir: 1 },
+      { x: 3.8, y: 25.2, type: 'flame', dir: -1 },
+      { x: -0.8, y: 26.8, type: 'red', dir: 1 },
+      { x: 3.6, y: 26.8, type: 'monkey', dir: -1 },
+      { x: -0.4, y: 29.45, type: 'yellowMonkey', dir: 1 },
+      { x: -6.8, y: 31.15, type: 'armored', dir: 1 },
+      { x: 4.4, y: 34.3, type: 'pyroDrop', dir: -1 },
+      { x: 1.8, y: 37.6, type: 'monkey', dir: -1 },
+      // Guardianes de la cámara final
+      { x: -7.2, y: 40.0, type: 'ninja', dir: 1 },
+      { x: 7.2, y: 40.0, type: 'yellowMonkey', dir: -1 },
+      { x: -6.8, y: 41.7, type: 'armored', dir: 1 },
+      { x: 6.8, y: 41.7, type: 'flame', dir: -1 },
+      { x: 0, y: 43.2, type: 'monkey', dir: 1 },
+      { x: -5.8, y: 44.8, type: 'pyroDrop', dir: 1 },
+      { x: 5.8, y: 44.8, type: 'pyroDrop', dir: -1 },
     ],
   },
   // NIVEL 22: JEFE 2
   {
     name: 'Santuario de la Tormenta',
-    theme: 'volcano',
+    theme: 'jungle',
     chapterTitle: 'Jefe 2 · Vortex, Señor de la Tormenta',
     storyText:
-      '¡Segundo Gran Jefe en el piso 22! Vortex domina los rayos y vendavales. Esquiva sus descargas, lanza esferas contra él y aprovecha los 33 segundos cuando caiga rendido.',
+      '¡Segundo Gran Jefe en el piso 22! Vortex domina los vientos sobre el templo de la jungla. Esquiva sus descargas, lanza esferas contra él y farmea puntos cuando caiga rendido.',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
       { x: -6.8, y: 1.85, yLeft: 2.4, yRight: 1.3, width: 6.8, depth: 2.2 },
@@ -1625,14 +1805,14 @@ const LEVELS: LevelDef[] = [
   },
 
   // ==========================================================================
-  // ACTO 3: NIVELES 23–32 (10 NUEVOS NIVELES) + ÚLTIMO JEFE (NV. 33)
+  // ISLA 3: MONTAÑAS DE NIEVE CON AURORA BOREAL Y TRUENOS (NV. 23–32 + JEFE FINAL NV. 33)
   // ==========================================================================
   {
-    name: 'Gran Acueducto',
-    theme: 'storm',
-    chapterTitle: 'Isla 3 · Cumbres de la Tormenta Aurora',
+    name: 'Cumbres del Trueno',
+    theme: 'ice',
+    chapterTitle: 'Isla 3 · Montañas Boreales del Trueno',
     storyText:
-      '¡Vortex ha caído! Ahora exploras las islas flotantes de la Tercera Isla, donde la aurora ilumina antiguos santuarios rumbo al Trono Boreal del Titán.',
+      '¡Vortex ha caído! Has llegado a las Montañas de Nieve bajo la Aurora Boreal, tormentas eléctricas y pájaros azules que sobrevuelan arrojando huevos desde lo alto.',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
       { x: -6.6, y: 1.65, width: 6.4, depth: 2.2 },
@@ -1654,87 +1834,87 @@ const LEVELS: LevelDef[] = [
       { x: 0, y: 5.2, type: 'ninja', dir: -1 },
       { x: -6.4, y: 6.9, type: 'pyroDrop', dir: 1 },
       { x: 6.4, y: 6.9, type: 'pyroDrop', dir: -1 },
-      { x: 0, y: 8.6, type: 'monkey', dir: 1 },
+      { x: -2.4, y: 8.6, type: 'blueBird', dir: 1 },
+      { x: 2.4, y: 8.6, type: 'blueBird', dir: -1 },
     ],
   },
   {
-    name: 'Rampas Rotas',
-    theme: 'storm',
+    name: 'Glaciar Fracturado',
+    theme: 'ice',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
-      { x: -5.2, y: 1.85, yLeft: 1.3, yRight: 2.4, width: 8.2, depth: 2.2 },
-      { x: 5.2, y: 1.85, yLeft: 2.4, yRight: 1.3, width: 8.2, depth: 2.2 },
-      { x: 0, y: 3.5, width: 6.6, depth: 2.2 },
-      { x: -6.6, y: 4.9, yLeft: 5.6, yRight: 4.2, width: 6.8, depth: 2.2 },
-      { x: 6.6, y: 4.9, yLeft: 4.2, yRight: 5.6, width: 6.8, depth: 2.2 },
-      { x: 0, y: 6.5, width: 8.6, depth: 2.2 },
-      { x: -5.8, y: 8.2, width: 5.6, depth: 2.2 },
-      { x: 5.8, y: 8.2, width: 5.6, depth: 2.2 },
+      { x: 0, y: 2.75, width: 13.0, depth: 2.2 },
+      { x: -6.6, y: 4.45, yLeft: 5.0, yRight: 3.9, width: 6.4, depth: 2.2 },
+      { x: 6.6, y: 4.45, yLeft: 3.9, yRight: 5.0, width: 6.4, depth: 2.2 },
+      { x: 0, y: 6.2, width: 9.2, depth: 2.2 },
+      { x: -6.0, y: 8.0, width: 5.4, depth: 2.2 },
+      { x: 6.0, y: 8.0, width: 5.4, depth: 2.2 },
     ],
     spawns: [
       { x: -7.5, y: 0, type: 'monkey', dir: 1 },
-      { x: 7.5, y: 0, type: 'flame', dir: -1 },
-      { x: -5.2, y: 2.0, type: 'ninja', dir: 1 },
-      { x: 5.2, y: 2.0, type: 'ninja', dir: -1 },
-      { x: 0, y: 3.5, type: 'armored', dir: 1 },
-      { x: -6.6, y: 5.0, type: 'monkey', dir: 1 },
-      { x: 6.6, y: 5.0, type: 'armored', dir: -1 },
-      { x: -5.8, y: 8.2, type: 'pyroDrop', dir: 1 },
-      { x: 5.8, y: 8.2, type: 'pyroDrop', dir: -1 },
+      { x: 0, y: 0, type: 'blue', dir: 1 },
+      { x: 7.5, y: 0, type: 'ninja', dir: -1 },
+      { x: -2.8, y: 2.75, type: 'flame', dir: 1 },
+      { x: 2.8, y: 2.75, type: 'armored', dir: -1 },
+      { x: -6.6, y: 4.6, type: 'monkey', dir: 1 },
+      { x: 6.6, y: 4.6, type: 'ninja', dir: -1 },
+      { x: -6.0, y: 8.0, type: 'pyroDrop', dir: 1 },
+      { x: 5.6, y: 8.0, type: 'blueBird', dir: -1 },
     ],
   },
   {
-    name: 'Balcón de Obsidiana',
-    theme: 'storm',
+    name: 'Desfiladero Boreal',
+    theme: 'ice',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
-      { x: -3.2, y: 1.65, width: 12.6, depth: 2.2 },
-      { x: 3.2, y: 3.3, width: 12.6, depth: 2.2 },
-      { x: -3.2, y: 5.0, width: 12.6, depth: 2.2 },
-      { x: 3.2, y: 6.7, width: 12.6, depth: 2.2 },
-      { x: 0, y: 8.4, width: 11.4, depth: 2.2 },
+      { x: -3.4, y: 1.65, width: 12.2, depth: 2.2 },
+      { x: 3.4, y: 3.3, width: 12.2, depth: 2.2 },
+      { x: -3.4, y: 5.0, width: 12.2, depth: 2.2 },
+      { x: 3.4, y: 6.7, width: 12.2, depth: 2.2 },
+      { x: 0, y: 8.4, width: 11.0, depth: 2.2 },
     ],
     spawns: [
       { x: -7.5, y: 0, type: 'ninja', dir: 1 },
       { x: 7.5, y: 0, type: 'monkey', dir: -1 },
-      { x: -3.2, y: 1.65, type: 'flame', dir: 1 },
-      { x: 3.2, y: 3.3, type: 'ninja', dir: -1 },
-      { x: 7.0, y: 3.3, type: 'flame', dir: -1 },
-      { x: -3.2, y: 5.0, type: 'monkey', dir: 1 },
-      { x: 3.2, y: 6.7, type: 'pyroDrop', dir: -1 },
-      { x: -3.0, y: 8.4, type: 'pyroDrop', dir: 1 },
-      { x: 3.0, y: 8.4, type: 'flame', dir: -1 },
+      { x: -3.4, y: 1.65, type: 'flame', dir: 1 },
+      { x: 3.4, y: 3.3, type: 'ninja', dir: -1 },
+      { x: 7.0, y: 3.3, type: 'armored', dir: -1 },
+      { x: -3.4, y: 5.0, type: 'monkey', dir: 1 },
+      { x: 3.4, y: 6.7, type: 'pyroDrop', dir: -1 },
+      { x: -4.2, y: 8.4, type: 'blueBird', dir: 1 },
+      { x: 4.2, y: 8.4, type: 'blueBird', dir: -1 },
     ],
   },
   {
-    name: 'Salón de la Aurora',
-    theme: 'storm',
+    name: 'Agujas de Escarcha',
+    theme: 'ice',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
       { x: 0, y: 1.65, width: 14.0, depth: 2.2 },
-      { x: -7.6, y: 3.2, width: 4.8, depth: 2.2 },
-      { x: 7.6, y: 3.2, width: 4.8, depth: 2.2 },
-      { x: 0, y: 3.5, width: 6.2, depth: 2.2 },
-      { x: -4.6, y: 5.2, yLeft: 5.8, yRight: 4.6, width: 7.2, depth: 2.2 },
-      { x: 4.6, y: 5.2, yLeft: 4.6, yRight: 5.8, width: 7.2, depth: 2.2 },
-      { x: 0, y: 7.0, width: 8.8, depth: 2.2 },
-      { x: 0, y: 8.7, width: 5.6, depth: 2.2 },
+      { x: -6.8, y: 3.35, width: 5.8, depth: 2.2 },
+      { x: 6.8, y: 3.35, width: 5.8, depth: 2.2 },
+      { x: -6.6, y: 6.2, width: 5.6, depth: 2.2 },
+      { x: 6.6, y: 6.2, width: 5.6, depth: 2.2 },
+      { x: 0, y: 7.9, width: 10.6, depth: 2.2 },
     ],
     spawns: [
       { x: -7.2, y: 0, type: 'monkey', dir: 1 },
       { x: 7.2, y: 0, type: 'ninja', dir: -1 },
-      { x: -4.0, y: 1.65, type: 'armored', dir: 1 },
-      { x: 4.0, y: 1.65, type: 'ninja', dir: -1 },
-      { x: -7.6, y: 3.2, type: 'flame', dir: 1 },
-      { x: 7.6, y: 3.2, type: 'flame', dir: -1 },
-      { x: -4.6, y: 5.3, type: 'pyroDrop', dir: 1 },
-      { x: 4.6, y: 5.3, type: 'pyroDrop', dir: -1 },
-      { x: 0, y: 8.7, type: 'monkey', dir: 1 },
+      { x: -3.5, y: 1.65, type: 'armored', dir: 1 },
+      { x: 3.5, y: 1.65, type: 'blue', dir: -1 },
+      { x: -6.8, y: 3.35, type: 'flame', dir: 1 },
+      { x: 6.8, y: 3.35, type: 'ninja', dir: -1 },
+      { x: -6.6, y: 6.2, type: 'pyroDrop', dir: 1 },
+      { x: 6.6, y: 6.2, type: 'pyroDrop', dir: -1 },
+      { x: 0, y: 7.9, type: 'blueBird', dir: 1 },
     ],
   },
   {
-    name: 'Torre del Eclipse',
-    theme: 'storm',
+    name: 'Bastión del Demonio Solar',
+    theme: 'ice',
+    chapterTitle: 'Tercer Enemigo Secundario · Nivel 27',
+    storyText:
+      '¡El último Guardián Ígneo de 2 vidas resiste en el Nivel 27! No puedes congelarlo: esquiva sus 4 bolas de fuego en 4 ejes y derríbalo lanzándole 2 enemigos atrapados.',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
       { x: -7.4, y: 1.65, width: 5.2, depth: 2.2 },
@@ -1742,26 +1922,26 @@ const LEVELS: LevelDef[] = [
       { x: 7.4, y: 1.65, width: 5.2, depth: 2.2 },
       { x: -4.0, y: 3.3, width: 6.4, depth: 2.2 },
       { x: 4.0, y: 3.3, width: 6.4, depth: 2.2 },
-      { x: 0, y: 5.0, width: 7.6, depth: 2.2 },
-      { x: -6.8, y: 6.6, width: 5.8, depth: 2.2 },
-      { x: 6.8, y: 6.6, width: 5.8, depth: 2.2 },
-      { x: 0, y: 8.3, width: 9.0, depth: 2.2 },
+      { x: 0, y: 5.0, width: 9.8, depth: 2.2 },
+      { x: -6.8, y: 6.65, width: 5.8, depth: 2.2 },
+      { x: 6.8, y: 6.65, width: 5.8, depth: 2.2 },
+      { x: 0, y: 8.3, width: 8.8, depth: 2.2 },
     ],
     spawns: [
       { x: -7.4, y: 0, type: 'ninja', dir: 1 },
       { x: 7.4, y: 0, type: 'ninja', dir: -1 },
       { x: 0, y: 1.65, type: 'monkey', dir: 1 },
       { x: -4.0, y: 3.3, type: 'flame', dir: 1 },
-      { x: 4.0, y: 3.3, type: 'flame', dir: -1 },
-      { x: 0, y: 5.0, type: 'monkey', dir: 1 },
-      { x: -6.8, y: 6.6, type: 'pyroDrop', dir: 1 },
-      { x: 6.8, y: 6.6, type: 'pyroDrop', dir: -1 },
-      { x: 0, y: 8.3, type: 'armored', dir: -1 },
+      { x: 4.0, y: 3.3, type: 'armored', dir: -1 },
+      { x: 0, y: 5.0, type: 'quadFire', dir: 1 },
+      { x: -6.8, y: 6.65, type: 'pyroDrop', dir: 1 },
+      { x: 6.8, y: 6.65, type: 'pyroDrop', dir: -1 },
+      { x: -3.2, y: 8.3, type: 'blueBird', dir: 1 },
     ],
   },
   {
-    name: 'Senda del Ventisquero',
-    theme: 'storm',
+    name: 'Puente de Relámpagos',
+    theme: 'ice',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
       { x: 3.8, y: 1.9, yLeft: 1.3, yRight: 2.5, width: 12.2, depth: 2.2 },
@@ -1777,39 +1957,38 @@ const LEVELS: LevelDef[] = [
       { x: -6.6, y: 3.3, type: 'ninja', dir: 1 },
       { x: 2.4, y: 4.9, type: 'monkey', dir: -1 },
       { x: -6.6, y: 6.2, type: 'pyroDrop', dir: 1 },
-      { x: 1.8, y: 7.8, type: 'flame', dir: 1 },
-      { x: 6.0, y: 8.0, type: 'pyroDrop', dir: -1 },
+      { x: 1.8, y: 7.8, type: 'armored', dir: 1 },
+      { x: -6.2, y: 6.2, type: 'blueBird', dir: 1 },
+      { x: 5.2, y: 8.05, type: 'blueBird', dir: -1 },
     ],
   },
   {
-    name: 'Caldera Helada',
-    theme: 'storm',
+    name: 'Abismo de Cristal',
+    theme: 'ice',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
       { x: -6.6, y: 1.65, width: 6.6, depth: 2.2 },
       { x: 6.6, y: 1.65, width: 6.6, depth: 2.2 },
-      { x: 0, y: 2.9, width: 7.6, depth: 2.2 },
-      { x: -6.6, y: 4.5, width: 6.4, depth: 2.2 },
-      { x: 6.6, y: 4.5, width: 6.4, depth: 2.2 },
-      { x: 0, y: 6.1, width: 8.4, depth: 2.2 },
-      { x: -5.8, y: 7.7, yLeft: 8.3, yRight: 7.1, width: 7.4, depth: 2.2 },
-      { x: 5.8, y: 7.7, yLeft: 7.1, yRight: 8.3, width: 7.4, depth: 2.2 },
+      { x: 0, y: 3.25, width: 8.6, depth: 2.2 },
+      { x: -6.4, y: 5.0, width: 6.6, depth: 2.2 },
+      { x: 6.4, y: 5.0, width: 6.6, depth: 2.2 },
+      { x: 0, y: 7.9, width: 11.2, depth: 2.2 },
     ],
     spawns: [
       { x: -7.0, y: 0, type: 'monkey', dir: 1 },
       { x: 7.0, y: 0, type: 'ninja', dir: -1 },
       { x: -6.6, y: 1.65, type: 'flame', dir: 1 },
       { x: 6.6, y: 1.65, type: 'flame', dir: -1 },
-      { x: 0, y: 2.9, type: 'ninja', dir: 1 },
-      { x: -6.6, y: 4.5, type: 'monkey', dir: 1 },
-      { x: 6.6, y: 4.5, type: 'blue', dir: -1 },
-      { x: -5.8, y: 7.8, type: 'pyroDrop', dir: 1 },
-      { x: 5.8, y: 7.8, type: 'pyroDrop', dir: -1 },
+      { x: 0, y: 3.25, type: 'ninja', dir: 1 },
+      { x: -6.4, y: 5.0, type: 'monkey', dir: 1 },
+      { x: 6.4, y: 5.0, type: 'armored', dir: -1 },
+      { x: -3.8, y: 7.9, type: 'blueBird', dir: 1 },
+      { x: 3.8, y: 7.9, type: 'blueBird', dir: -1 },
     ],
   },
   {
-    name: 'Ciudadela de Granizo',
-    theme: 'storm',
+    name: 'Fortaleza Ártica',
+    theme: 'ice',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
       { x: 0, y: 1.65, width: 15.8, depth: 2.2 },
@@ -1826,66 +2005,138 @@ const LEVELS: LevelDef[] = [
       { x: -7.5, y: 0, type: 'ninja', dir: 1 },
       { x: 7.5, y: 0, type: 'monkey', dir: -1 },
       { x: -4.0, y: 1.65, type: 'ninja', dir: 1 },
-      { x: 4.0, y: 1.65, type: 'blue', dir: -1 },
+      { x: 4.0, y: 1.65, type: 'armored', dir: -1 },
       { x: -5.2, y: 3.3, type: 'flame', dir: 1 },
       { x: 5.2, y: 3.3, type: 'flame', dir: -1 },
       { x: 0, y: 4.9, type: 'monkey', dir: 1 },
       { x: -4.8, y: 6.6, type: 'pyroDrop', dir: 1 },
       { x: 4.8, y: 6.6, type: 'pyroDrop', dir: -1 },
-      { x: 0, y: 8.3, type: 'flame', dir: 1 },
+      { x: -2.8, y: 8.3, type: 'blueBird', dir: 1 },
+      { x: 2.8, y: 8.3, type: 'blueBird', dir: -1 },
     ],
   },
   {
-    name: 'Muralla del Trueno',
-    theme: 'storm',
+    name: 'Torre de la Aurora',
+    theme: 'ice',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
-      { x: -6.2, y: 1.9, yLeft: 2.5, yRight: 1.3, width: 7.8, depth: 2.2 },
-      { x: 6.2, y: 1.9, yLeft: 1.3, yRight: 2.5, width: 7.8, depth: 2.2 },
-      { x: 0, y: 3.6, width: 10.6, depth: 2.2 },
-      { x: -6.4, y: 5.3, width: 6.2, depth: 2.2 },
-      { x: 6.4, y: 5.3, width: 6.2, depth: 2.2 },
-      { x: 0, y: 6.9, yLeft: 6.3, yRight: 7.5, width: 9.6, depth: 2.2 },
-      { x: -6.6, y: 8.5, width: 5.6, depth: 2.2 },
-      { x: 6.6, y: 8.5, width: 5.6, depth: 2.2 },
+      { x: -5.8, y: 2.75, width: 7.6, depth: 2.2 },
+      { x: 5.8, y: 2.75, width: 7.6, depth: 2.2 },
+      { x: 0, y: 4.45, width: 10.6, depth: 2.2 },
+      { x: -6.4, y: 7.3, width: 6.0, depth: 2.2 },
+      { x: 6.4, y: 7.3, width: 6.0, depth: 2.2 },
+      { x: 0, y: 8.85, width: 7.6, depth: 2.2 },
     ],
     spawns: [
-      { x: -7.5, y: 0, type: 'monkey', dir: 1 },
-      { x: 7.5, y: 0, type: 'ninja', dir: -1 },
-      { x: -6.2, y: 2.0, type: 'ninja', dir: 1 },
-      { x: 6.2, y: 2.0, type: 'armored', dir: -1 },
-      { x: 0, y: 3.6, type: 'flame', dir: 1 },
-      { x: -6.4, y: 5.3, type: 'monkey', dir: 1 },
-      { x: 6.4, y: 5.3, type: 'flame', dir: -1 },
-      { x: 0, y: 7.0, type: 'armored', dir: -1 },
-      { x: -6.6, y: 8.5, type: 'pyroDrop', dir: 1 },
-      { x: 6.6, y: 8.5, type: 'pyroDrop', dir: -1 },
+      { x: -7.2, y: 0, type: 'monkey', dir: 1 },
+      { x: 7.2, y: 0, type: 'ninja', dir: -1 },
+      { x: -5.8, y: 2.75, type: 'blue', dir: 1 },
+      { x: 5.8, y: 2.75, type: 'armored', dir: -1 },
+      { x: -2.0, y: 4.45, type: 'flame', dir: 1 },
+      { x: 2.0, y: 4.45, type: 'monkey', dir: -1 },
+      { x: -6.4, y: 7.3, type: 'pyroDrop', dir: 1 },
+      { x: 6.4, y: 7.3, type: 'pyroDrop', dir: -1 },
+      { x: 0, y: 8.85, type: 'blueBird', dir: -1 },
     ],
   },
+  // NIVEL 32: TORRE EXTREMA DEL ABISMO BOREAL (MÁS ALTA Y DIFÍCIL, CON 3 LUGARES INALCANZABLES Y CAÍDAS DIRECTAS AL SUELO)
   {
-    name: 'Umbral del Trono',
-    theme: 'storm',
+    name: 'Antesala del Titán · Aguja del Abismo',
+    theme: 'ice',
+    chapterTitle: 'Ascenso al Trono Boreal',
+    storyText:
+      '¡La escalada más extrema del juego sobre un mar de fuego ascendente! Islas diminutas sobre caídas directas y 3 portales inaccesibles donde deberás congelar enemigos para trepar antes de que la lava consuma la torre.',
+    isTowerClimb: true,
+    towerScrollSpeed: 1.38,
+    towerTopY: 52.8,
+    towerCeilingY: 62.5,
+    towerPuzzleFloors: [
+      { y: 13.85, spawnY: 11.2, x: 0.4, type: 'blue' },
+      { y: 27.75, spawnY: 25.1, x: -0.4, type: 'red' },
+      { y: 41.6, spawnY: 38.95, x: 0, type: 'blue' },
+    ],
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
-      { x: 0, y: 1.65, width: 11.0, depth: 2.2 },
-      { x: -7.2, y: 3.1, yLeft: 3.7, yRight: 2.5, width: 5.8, depth: 2.2 },
-      { x: 7.2, y: 3.1, yLeft: 2.5, yRight: 3.7, width: 5.8, depth: 2.2 },
-      { x: 0, y: 4.7, width: 12.0, depth: 2.2 },
-      { x: -6.8, y: 6.4, width: 6.0, depth: 2.2 },
-      { x: 6.8, y: 6.4, width: 6.0, depth: 2.2 },
-      { x: 0, y: 8.2, width: 10.2, depth: 2.2 },
+      // Tramo 1: Islas estrechas con vacío central directo al suelo
+      { x: -7.8, y: 1.6, width: 3.8, depth: 2.2 },
+      { x: 7.8, y: 1.6, width: 3.8, depth: 2.2 },
+      { x: -2.4, y: 3.2, width: 3.4, depth: 2.2 },
+      { x: 2.4, y: 3.2, width: 3.4, depth: 2.2 },
+      { x: -7.6, y: 4.8, yLeft: 5.2, yRight: 4.4, width: 4.0, depth: 2.2 },
+      { x: -2.2, y: 6.4, width: 3.2, depth: 2.2 },
+      { x: 3.6, y: 8.0, width: 3.4, depth: 2.2 },
+      { x: 7.8, y: 9.6, yLeft: 9.2, yRight: 10.0, width: 3.8, depth: 2.2 },
+      // Base de lugar inalcanzable 1 (gap +2.65 hacia 13.85)
+      { x: 0.4, y: 11.2, width: 9.2, depth: 2.2 },
+      { x: -0.6, y: 13.85, width: 6.6, depth: 2.2 },
+      // Tramo 2: Zig-zag sobre pozo abismal directo
+      { x: -7.4, y: 15.45, width: 3.8, depth: 2.2 },
+      { x: -2.0, y: 17.05, yLeft: 16.65, yRight: 17.45, width: 3.6, depth: 2.2 },
+      { x: 3.8, y: 18.65, width: 3.4, depth: 2.2 },
+      { x: 8.0, y: 20.25, width: 3.4, depth: 2.2 },
+      { x: 2.6, y: 21.85, yLeft: 22.25, yRight: 21.45, width: 3.8, depth: 2.2 },
+      { x: -3.2, y: 23.5, width: 3.4, depth: 2.2 },
+      // Base de lugar inalcanzable 2 (gap +2.65 hacia 27.75)
+      { x: -0.4, y: 25.1, width: 9.2, depth: 2.2 },
+      { x: 0.4, y: 27.75, width: 6.6, depth: 2.2 },
+      // Tramo 3: Cornisas heladas inclinadas con caída directa
+      { x: 7.2, y: 29.35, width: 3.8, depth: 2.2 },
+      { x: 1.8, y: 30.95, width: 3.4, depth: 2.2 },
+      { x: -4.0, y: 32.55, yLeft: 32.95, yRight: 32.15, width: 3.8, depth: 2.2 },
+      { x: -8.0, y: 34.15, width: 3.4, depth: 2.2 },
+      { x: -2.4, y: 35.75, width: 3.4, depth: 2.2 },
+      { x: 3.4, y: 37.35, yLeft: 36.95, yRight: 37.75, width: 3.8, depth: 2.2 },
+      // Base de lugar inalcanzable 3 (gap +2.65 hacia 41.6)
+      { x: 0, y: 38.95, width: 9.2, depth: 2.2 },
+      { x: 0, y: 41.6, width: 6.8, depth: 2.2 },
+      // Tramo 4: Sprint final al santuario superior
+      { x: -6.8, y: 43.2, width: 3.8, depth: 2.2 },
+      { x: -1.4, y: 44.8, width: 3.4, depth: 2.2 },
+      { x: 4.4, y: 46.4, yLeft: 46.8, yRight: 46.0, width: 3.8, depth: 2.2 },
+      { x: 7.8, y: 48.0, width: 3.6, depth: 2.2 },
+      { x: 2.2, y: 49.6, width: 3.8, depth: 2.2 },
+      { x: -3.4, y: 51.2, width: 4.6, depth: 2.2 },
+      // Cámara de la cima
+      { x: 0, y: 52.8, width: 20.8, depth: 2.6, isFloor: true },
+      { x: -6.8, y: 54.4, yLeft: 54.9, yRight: 53.9, width: 5.8, depth: 2.2 },
+      { x: 6.8, y: 54.4, yLeft: 53.9, yRight: 54.9, width: 5.8, depth: 2.2 },
+      { x: 0, y: 56.0, width: 7.6, depth: 2.2 },
+      { x: -6.0, y: 57.6, width: 4.4, depth: 2.2 },
+      { x: 6.0, y: 57.6, width: 4.4, depth: 2.2 },
     ],
     spawns: [
-      { x: -7.8, y: 0, type: 'ninja', dir: 1 },
-      { x: 7.8, y: 0, type: 'ninja', dir: -1 },
-      { x: 0, y: 1.65, type: 'monkey', dir: 1 },
-      { x: -7.2, y: 3.2, type: 'monkey', dir: 1 },
-      { x: 7.2, y: 3.2, type: 'blue', dir: -1 },
-      { x: -3.0, y: 4.7, type: 'ninja', dir: 1 },
-      { x: 3.0, y: 4.7, type: 'armored', dir: -1 },
-      { x: -6.8, y: 6.4, type: 'pyroDrop', dir: 1 },
-      { x: 6.8, y: 6.4, type: 'pyroDrop', dir: -1 },
-      { x: 0, y: 8.2, type: 'monkey', dir: 1 },
+      { x: -7.8, y: 1.6, type: 'ninja', dir: 1 },
+      { x: 7.8, y: 1.6, type: 'monkey', dir: -1 },
+      { x: -7.6, y: 4.9, type: 'armored', dir: 1 },
+      { x: 3.6, y: 8.0, type: 'flame', dir: -1 },
+      { x: 7.8, y: 9.6, type: 'blueBird', dir: -1 },
+      { x: -1.6, y: 11.2, type: 'blue', dir: 1 },
+      { x: 2.6, y: 11.2, type: 'ninja', dir: -1 },
+      { x: -0.6, y: 13.85, type: 'monkey', dir: 1 },
+      { x: -2.0, y: 17.15, type: 'pyroDrop', dir: 1 },
+      { x: 8.0, y: 20.25, type: 'ninja', dir: -1 },
+      { x: 2.6, y: 21.95, type: 'armored', dir: -1 },
+      { x: -2.6, y: 25.1, type: 'red', dir: 1 },
+      { x: 2.2, y: 25.1, type: 'monkey', dir: -1 },
+      { x: 0.4, y: 27.75, type: 'flame', dir: 1 },
+      { x: 7.2, y: 29.35, type: 'ninja', dir: -1 },
+      { x: -4.0, y: 32.65, type: 'armored', dir: 1 },
+      { x: 3.4, y: 37.45, type: 'pyroDrop', dir: -1 },
+      { x: -2.4, y: 38.95, type: 'blue', dir: 1 },
+      { x: 2.4, y: 38.95, type: 'ninja', dir: -1 },
+      { x: 0, y: 41.6, type: 'monkey', dir: 1 },
+      { x: -6.8, y: 43.2, type: 'armored', dir: 1 },
+      { x: 4.4, y: 46.5, type: 'ninja', dir: -1 },
+      { x: 2.2, y: 49.6, type: 'monkey', dir: 1 },
+      // Guardianes de la cámara final
+      { x: -7.4, y: 52.8, type: 'ninja', dir: 1 },
+      { x: 7.4, y: 52.8, type: 'ninja', dir: -1 },
+      { x: -6.8, y: 54.5, type: 'monkey', dir: 1 },
+      { x: 6.8, y: 54.5, type: 'armored', dir: -1 },
+      { x: 0, y: 56.0, type: 'flame', dir: 1 },
+      { x: -6.0, y: 57.6, type: 'pyroDrop', dir: 1 },
+      { x: 6.0, y: 57.6, type: 'pyroDrop', dir: -1 },
+      { x: 0, y: 56.0, type: 'blueBird', dir: -1 },
     ],
   },
   // NIVEL 33: ÚLTIMO JEFE
@@ -1894,7 +2145,7 @@ const LEVELS: LevelDef[] = [
     theme: 'glacial',
     chapterTitle: 'Último Jefe · El Titán Boreal',
     storyText:
-      '¡Piso 33 — El Combate Final! El Titán Boreal custodia el corazón de Frostyland. Usa las rampas y plataformas para lanzar esferas contra su coraza. ¡Cuando caiga rendido, tendrás 33 segundos de gloria para farmear puntos!',
+      '¡Piso 33 — El Combate Final bajo la Aurora Boreal y los Truenos! Derrota al Titán Boreal lanzando esferas contra su coraza y aprovecha los 33 segundos finales para farmear puntos.',
     platforms: [
       { x: 0, y: 0, width: 22.0, depth: 3.4, isFloor: true },
       { x: -6.6, y: 1.9, yLeft: 2.5, yRight: 1.3, width: 7.0, depth: 2.2 },
@@ -2027,6 +2278,29 @@ class ArcadeAudio {
     });
   }
 
+  public eggDrop(): void {
+    this.playTone(680, 290, 0.12, 'sine', 0.08);
+  }
+
+  public eggCrack(): void {
+    this.playTone(460, 140, 0.11, 'triangle', 0.09);
+    this.playTone(920, 380, 0.07, 'square', 0.05);
+  }
+
+  public fireBreath(): void {
+    this.playTone(175, 92, 0.36, 'sawtooth', 0.09);
+    this.playTone(340, 140, 0.28, 'triangle', 0.06);
+  }
+
+  public tornadoStart(): void {
+    this.playTone(210, 620, 0.24, 'triangle', 0.09);
+  }
+
+  public ghostSpawn(): void {
+    this.playTone(190, 82, 0.55, 'sawtooth', 0.13);
+    setTimeout(() => this.playTone(310, 140, 0.45, 'sine', 0.1), 160);
+  }
+
   public dispose(): void {
     if (this.ctx) {
       this.ctx.close().catch(() => {});
@@ -2082,7 +2356,58 @@ export class SnowBrosEngine {
   private windWhiteMat!: THREE.MeshBasicMaterial;
   private hazardGeo!: THREE.SphereGeometry;
   private hazardFireMat!: THREE.MeshStandardMaterial;
-  private hazardIceMat!: THREE.MeshStandardMaterial;
+  private fireHazardShaderMat!: THREE.ShaderMaterial;
+  private hazardIceMat!: THREE.MeshPhysicalMaterial;
+  private hazardIceCoreMat!: THREE.MeshBasicMaterial;
+  private hazardIceLanceGeo!: THREE.LatheGeometry;
+  private hazardIceCoreGeo!: THREE.OctahedronGeometry;
+  private hazardFireCoreGeo!: THREE.SphereGeometry;
+  private hazardFireShellGeo!: THREE.OctahedronGeometry;
+  private hazardFireTailGeo!: THREE.ConeGeometry;
+  private hazardEggShellGeo!: THREE.LatheGeometry;
+  private hazardEggHalfGeo!: THREE.SphereGeometry;
+  private hazardFireCoreMat!: THREE.MeshBasicMaterial;
+  private hazardFireTailMat!: THREE.MeshBasicMaterial;
+  private hazardEggShellMat!: THREE.MeshPhysicalMaterial;
+  private hazardEggYolkMat!: THREE.MeshBasicMaterial;
+  private tornadoOuterGeo!: THREE.LatheGeometry;
+  private tornadoInnerGeo!: THREE.LatheGeometry;
+  private tornadoRibbonGeo1!: THREE.TubeGeometry;
+  private tornadoRibbonGeo2!: THREE.TubeGeometry;
+  private tornadoDustRingGeo!: THREE.RingGeometry;
+  private tornadoOuterShaderMat!: THREE.ShaderMaterial;
+  private tornadoInnerShaderMat!: THREE.ShaderMaterial;
+  private tornadoRibbonMat!: THREE.MeshBasicMaterial;
+  private tornadoDustRingMat!: THREE.MeshBasicMaterial;
+  private flameBreathOuterGeo!: THREE.LatheGeometry;
+  private flameBreathInnerGeo!: THREE.LatheGeometry;
+  private flameBreathMuzzleGeo!: THREE.RingGeometry;
+  private flameBreathShaderMat!: THREE.ShaderMaterial;
+  private flameBreathInnerMat!: THREE.MeshBasicMaterial;
+  private flameBreathMuzzleMat!: THREE.MeshBasicMaterial;
+  private featherGeo!: THREE.ConeGeometry;
+  private featherWhiteMat!: THREE.MeshBasicMaterial;
+  private featherBlueMat!: THREE.MeshBasicMaterial;
+  private shockRingGeo!: THREE.RingGeometry;
+  private ninjaSlashGeo!: THREE.ConeGeometry;
+  private ninjaGlintGeo!: THREE.OctahedronGeometry;
+  private ninjaSlashMat!: THREE.MeshBasicMaterial;
+  private ninjaGlintMat!: THREE.MeshBasicMaterial;
+  private quadBeamGeo!: THREE.CylinderGeometry;
+  private quadBeamMat!: THREE.MeshBasicMaterial;
+  private parachuteCanopyGeo!: THREE.SphereGeometry;
+  private parachuteBandGeo!: THREE.TorusGeometry;
+  private parachuteCordGeo!: THREE.CylinderGeometry;
+  private parachuteCanopyMat!: THREE.MeshStandardMaterial;
+  private parachuteStripeMat!: THREE.MeshStandardMaterial;
+  private parachuteCordMat!: THREE.MeshStandardMaterial;
+  private towerLavaSurfaceGeo!: THREE.PlaneGeometry;
+  private towerLavaCurtainGeo!: THREE.PlaneGeometry;
+  private towerFireRibbonGeo!: THREE.PlaneGeometry;
+  private towerLavaFluidShaderMat!: THREE.ShaderMaterial;
+  private towerLiveFireShaderMat!: THREE.ShaderMaterial;
+  private towerLavaGroup: THREE.Group | null = null;
+  private towerLavaLight: THREE.PointLight | null = null;
 
   private projMats!: Record<ElementalHeroId, THREE.MeshStandardMaterial>;
   private crustMats!: Record<ElementalHeroId, THREE.MeshStandardMaterial>;
@@ -2098,10 +2423,10 @@ export class SnowBrosEngine {
   private cloudMat!: THREE.MeshStandardMaterial;
   private starMat!: THREE.PointsMaterial;
   private ambientFlakeMat!: THREE.MeshBasicMaterial;
+  private desertIslandGroup!: THREE.Group;
+  private jungleIslandGroup!: THREE.Group;
   private iceIslandGroup!: THREE.Group;
-  private volcanoIslandGroup!: THREE.Group;
-  private stormIslandGroup!: THREE.Group;
-  private activeIslandTheme: LevelDef['theme'] = 'ice';
+  private activeIslandTheme: LevelDef['theme'] = 'desert';
   private driftingClouds: Array<{ mesh: THREE.Group; speed: number; baseY: number; phase: number }> = [];
   private swayingProps: Array<{ mesh: THREE.Object3D; baseRotZ: number; speed: number; amp: number; phase: number }> = [];
   private floatingProps: Array<{
@@ -2118,11 +2443,13 @@ export class SnowBrosEngine {
     speed: number;
     phase: number;
   }> = [];
-  private lavaPlumes: Array<{ mesh: THREE.Mesh; baseY: number; speed: number; phase: number }> = [];
+  private lightningBolts: THREE.Group[] = [];
   private skyLightningMat: THREE.MeshBasicMaterial | null = null;
-  private skyLightningTimer = 3.5;
+  private skyLightningTimer = 2.6;
+  private thunderBoltBurst = 0;
 
   private waterShaderUniforms: Array<{ uTime: { value: number } }> = [];
+  private vfxShaderUniforms: Array<{ uTime: { value: number } }> = [];
   private waterTrails = new Map<number, WaterStreamTrail>();
   private electricRigs = new Map<number, ElectricRig>();
   private windRigs = new Map<number, WindVortexRig>();
@@ -2144,6 +2471,9 @@ export class SnowBrosEngine {
   private player!: PlayerState;
   private enemies: EnemyState[] = [];
   private boss: BossState | null = null;
+  private ghost: GhostChaserState | null = null;
+  private levelTimeRemaining = 180;
+  private levelTimerHudSec = 180;
   private projectiles: SnowProjectile[] = [];
   private hazards: EnemyHazard[] = [];
   private pickups: PickupItem[] = [];
@@ -2156,6 +2486,14 @@ export class SnowBrosEngine {
   private bonusRainTimer = 0;
   private bonusRainHudSec = 0;
   private bonusRainTriggered = false;
+  private quadHelperTimer = 0;
+  private towerScrollY = 0;
+  private towerMaxScrollY = 0;
+  private towerScrollGrace = 0;
+  private towerSummitReached = false;
+  private towerPendingSpawns: Array<{ x: number; y: number; type: EnemyKind; dir: 1 | -1 }> = [];
+  private towerHudPct = -1;
+  private towerPuzzleTimer = 0;
   private giantHudSec = 0;
   private giantVisualActive = false;
   private playerGlowMats: Array<{
@@ -2183,6 +2521,13 @@ export class SnowBrosEngine {
   private handleKeyUpBound: (e: KeyboardEvent) => void;
   private handleContextLostBound: (e: Event) => void;
   private handleContextRestoredBound: () => void;
+  private handleMapPointerMoveBound: (e: PointerEvent) => void;
+  private handleMapPointerDownBound: (e: PointerEvent) => void;
+  private handleMapPointerUpBound: (e: PointerEvent) => void;
+  private mapPointerDownPos: { x: number; y: number } | null = null;
+  private worldMap!: WorldMapController;
+  private resizeObserver: ResizeObserver | null = null;
+  private cameraAspectZBoost = 0;
 
   constructor(
     container: HTMLElement,
@@ -2254,6 +2599,25 @@ export class SnowBrosEngine {
     this.createPlayer();
     this.loadLevel(0);
 
+    const levelMetas = LEVELS.map((lvl, idx) => ({
+      level: idx + 1,
+      island: (idx < 11 ? 1 : idx < 22 ? 2 : 3) as 1 | 2 | 3,
+      name: lvl.name,
+      isBoss: Boolean(lvl.boss),
+    }));
+    this.worldMap = new WorldMapController(
+      this.renderer,
+      this.scene.environment,
+      levelMetas,
+      this.selectedHero,
+      () => this.emitHud(),
+      (isJump) => {
+        if (isJump) this.audio.jump();
+        else this.audio.pickup();
+      }
+    );
+    this.worldMap.resize(width, height);
+
     if (USE_EXTERNAL_GLB_MODELS) {
       this.tryAutoloadExternalModels();
     }
@@ -2272,12 +2636,47 @@ export class SnowBrosEngine {
     this.handleContextRestoredBound = () => {
       this.onContextError(false);
     };
+    this.handleMapPointerMoveBound = (e: PointerEvent) => {
+      if (this.phase !== 'worldMap') return;
+      const over = this.worldMap.handlePointerMove(e.clientX, e.clientY, this.renderer.domElement);
+      this.renderer.domElement.style.cursor = over ? 'pointer' : 'default';
+    };
+    this.handleMapPointerDownBound = (e: PointerEvent) => {
+      if (this.phase !== 'worldMap') return;
+      this.mapPointerDownPos = { x: e.clientX, y: e.clientY };
+    };
+    this.handleMapPointerUpBound = (e: PointerEvent) => {
+      if (this.phase !== 'worldMap') return;
+      const down = this.mapPointerDownPos;
+      this.mapPointerDownPos = null;
+      if (down && Math.hypot(e.clientX - down.x, e.clientY - down.y) > 22) return;
+      const res = this.worldMap.handlePointerClick(e.clientX, e.clientY, this.renderer.domElement);
+      if (res.clickedLevel !== null && !res.unlocked) {
+        this.bannerText = `Completa el nivel ${res.clickedLevel - 1} para desbloquear el ${res.clickedLevel}`;
+        this.emitHud();
+      } else if (res.unlocked) {
+        this.bannerText = null;
+        this.emitHud();
+      }
+    };
 
     window.addEventListener('resize', this.handleResizeBound);
+    window.addEventListener('orientationchange', this.handleResizeBound);
+    document.addEventListener('fullscreenchange', this.handleResizeBound);
+    document.addEventListener('webkitfullscreenchange', this.handleResizeBound);
     window.addEventListener('keydown', this.handleKeyDownBound);
     window.addEventListener('keyup', this.handleKeyUpBound);
+    this.renderer.domElement.addEventListener('pointermove', this.handleMapPointerMoveBound);
+    this.renderer.domElement.addEventListener('pointerdown', this.handleMapPointerDownBound);
+    this.renderer.domElement.addEventListener('pointerup', this.handleMapPointerUpBound);
     this.renderer.domElement.addEventListener('webglcontextlost', this.handleContextLostBound);
     this.renderer.domElement.addEventListener('webglcontextrestored', this.handleContextRestoredBound);
+
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(() => this.handleResize());
+      this.resizeObserver.observe(this.container);
+    }
+    this.handleResize();
 
     this.emitHud();
     this.startLoop();
@@ -2301,6 +2700,7 @@ export class SnowBrosEngine {
     this.keyLight.shadow.bias = -0.0005;
     this.keyLight.shadow.normalBias = 0.02;
     this.scene.add(this.keyLight);
+    this.scene.add(this.keyLight.target);
 
     this.rimLight = new THREE.DirectionalLight(0x60a5fa, 0.95);
     this.rimLight.position.set(-14, 12, -10);
@@ -2401,19 +2801,605 @@ export class SnowBrosEngine {
     this.dropletGeo = new THREE.SphereGeometry(0.11, 8, 6);
     this.sparkGeo = new THREE.BoxGeometry(0.055, 0.28, 0.055);
     this.windGustGeo = new THREE.BoxGeometry(0.28, 0.055, 0.055);
-    this.hazardGeo = new THREE.SphereGeometry(0.27, 12, 10);
-    this.hazardFireMat = new THREE.MeshStandardMaterial({
-      color: 0xfb923c,
-      emissive: 0xef4444,
-      emissiveIntensity: 0.9,
-      roughness: 0.25,
+    this.hazardGeo = new THREE.SphereGeometry(0.28, 16, 14);
+    this.hazardFireCoreGeo = new THREE.SphereGeometry(0.18, 10, 8);
+    this.hazardFireShellGeo = new THREE.OctahedronGeometry(0.32, 0);
+    this.hazardFireTailGeo = new THREE.ConeGeometry(0.26, 0.92, 14, 1, true);
+    this.hazardFireTailGeo.rotateZ(Math.PI / 2);
+    this.hazardFireTailGeo.translate(-0.42, 0, 0);
+
+    // Lanza de hielo cristalina multi-faceta
+    const icePts = [
+      new THREE.Vector2(0.0, -0.44),
+      new THREE.Vector2(0.14, -0.14),
+      new THREE.Vector2(0.22, 0.05),
+      new THREE.Vector2(0.1, 0.28),
+      new THREE.Vector2(0.0, 0.48),
+    ];
+    this.hazardIceLanceGeo = new THREE.LatheGeometry(icePts, 6);
+    this.hazardIceLanceGeo.rotateZ(-Math.PI / 2);
+    this.hazardIceCoreGeo = new THREE.OctahedronGeometry(0.14, 0);
+
+    // Huevo 3D realista con perfil anatómico LatheGeometry y cáscara moteada pintada
+    const eggPts = [
+      new THREE.Vector2(0.0, -0.27),
+      new THREE.Vector2(0.12, -0.245),
+      new THREE.Vector2(0.2, -0.16),
+      new THREE.Vector2(0.23, -0.05),
+      new THREE.Vector2(0.215, 0.07),
+      new THREE.Vector2(0.165, 0.2),
+      new THREE.Vector2(0.09, 0.3),
+      new THREE.Vector2(0.0, 0.35),
+    ];
+    this.hazardEggShellGeo = new THREE.LatheGeometry(eggPts, 20);
+    this.hazardEggHalfGeo = new THREE.SphereGeometry(0.21, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.52);
+
+    const eggCanvas = document.createElement('canvas');
+    eggCanvas.width = 128;
+    eggCanvas.height = 128;
+    const ectx = eggCanvas.getContext('2d')!;
+    const eggGrad = ectx.createLinearGradient(0, 0, 0, 128);
+    eggGrad.addColorStop(0, '#fffdf5');
+    eggGrad.addColorStop(0.55, '#fef6e0');
+    eggGrad.addColorStop(1, '#f5e6c4');
+    ectx.fillStyle = eggGrad;
+    ectx.fillRect(0, 0, 128, 128);
+    for (let s = 0; s < 34; s++) {
+      const sx = (s * 43 + 11) % 120 + 4;
+      const sy = (s * 67 + 17) % 108 + 10;
+      const sr = 2.2 + (s % 4) * 1.4;
+      ectx.fillStyle = s % 3 === 0 ? 'rgba(56, 189, 248, 0.68)' : s % 3 === 1 ? 'rgba(14, 165, 233, 0.45)' : 'rgba(217, 119, 6, 0.28)';
+      ectx.beginPath();
+      ectx.ellipse(sx, sy, sr * 1.25, sr * 0.85, (s * 0.7) % Math.PI, 0, Math.PI * 2);
+      ectx.fill();
+    }
+    const eggTex = new THREE.CanvasTexture(eggCanvas);
+    eggTex.colorSpace = THREE.SRGBColorSpace;
+    eggTex.wrapS = THREE.RepeatWrapping;
+    eggTex.anisotropy = maxAniso;
+    this.disposableTextures.push(eggTex);
+
+    // Tornado volumétrico AAA para el Mono Azul
+    const tornOuterPts = [
+      new THREE.Vector2(0.24, 0.04),
+      new THREE.Vector2(0.32, 0.36),
+      new THREE.Vector2(0.5, 0.82),
+      new THREE.Vector2(0.78, 1.38),
+      new THREE.Vector2(1.06, 1.88),
+      new THREE.Vector2(1.22, 2.2),
+    ];
+    this.tornadoOuterGeo = new THREE.LatheGeometry(tornOuterPts, 28);
+    const tornInnerPts = [
+      new THREE.Vector2(0.14, 0.06),
+      new THREE.Vector2(0.21, 0.44),
+      new THREE.Vector2(0.34, 0.96),
+      new THREE.Vector2(0.54, 1.54),
+      new THREE.Vector2(0.74, 2.1),
+    ];
+    this.tornadoInnerGeo = new THREE.LatheGeometry(tornInnerPts, 22);
+
+    const makeHelixTube = (phaseOffset: number, radiusScale: number, tubeR: number): THREE.TubeGeometry => {
+      const pts: THREE.Vector3[] = [];
+      const steps = 32;
+      for (let k = 0; k <= steps; k++) {
+        const u = k / steps;
+        const ang = u * Math.PI * 2 * 2.5 + phaseOffset;
+        const r = (0.24 + Math.pow(u, 1.15) * 0.94) * radiusScale;
+        pts.push(new THREE.Vector3(Math.cos(ang) * r, 0.08 + u * 2.08, Math.sin(ang) * r));
+      }
+      return new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 44, tubeR, 6, false);
+    };
+    this.tornadoRibbonGeo1 = makeHelixTube(0, 1.0, 0.042);
+    this.tornadoRibbonGeo2 = makeHelixTube(Math.PI, 0.86, 0.032);
+    this.tornadoDustRingGeo = new THREE.RingGeometry(0.22, 0.98, 24);
+    this.tornadoDustRingGeo.rotateX(-Math.PI / 2);
+
+    // Aliento de fuego direccional volumétrico (4 ejes) para el Chango Amarillo
+    const breathOuterPts = [
+      new THREE.Vector2(0.08, 0.0),
+      new THREE.Vector2(0.24, 0.42),
+      new THREE.Vector2(0.46, 1.15),
+      new THREE.Vector2(0.64, 2.05),
+      new THREE.Vector2(0.56, 2.85),
+      new THREE.Vector2(0.18, 3.35),
+      new THREE.Vector2(0.0, 3.45),
+    ];
+    this.flameBreathOuterGeo = new THREE.LatheGeometry(breathOuterPts, 22);
+    this.flameBreathOuterGeo.rotateZ(-Math.PI / 2);
+
+    const breathInnerPts = [
+      new THREE.Vector2(0.06, 0.0),
+      new THREE.Vector2(0.18, 0.45),
+      new THREE.Vector2(0.28, 1.1),
+      new THREE.Vector2(0.22, 1.78),
+      new THREE.Vector2(0.0, 2.25),
+    ];
+    this.flameBreathInnerGeo = new THREE.LatheGeometry(breathInnerPts, 16);
+    this.flameBreathInnerGeo.rotateZ(-Math.PI / 2);
+
+    this.flameBreathMuzzleGeo = new THREE.RingGeometry(0.14, 0.36, 18);
+    this.flameBreathMuzzleGeo.rotateY(Math.PI / 2);
+
+    this.featherGeo = new THREE.ConeGeometry(0.08, 0.3, 4);
+    this.featherGeo.scale(1.0, 1.0, 0.28);
+    this.shockRingGeo = new THREE.RingGeometry(0.26, 0.44, 24);
+    this.shockRingGeo.rotateX(-Math.PI / 2);
+
+    this.ninjaSlashGeo = new THREE.ConeGeometry(0.32, 1.35, 8, 1, true);
+    this.ninjaSlashGeo.rotateZ(Math.PI / 2);
+    this.ninjaGlintGeo = new THREE.OctahedronGeometry(0.16, 0);
+    this.quadBeamGeo = new THREE.CylinderGeometry(0.06, 0.14, 1.35, 8, 1, true);
+
+    this.parachuteCanopyGeo = new THREE.SphereGeometry(0.86, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.56);
+    this.parachuteBandGeo = new THREE.TorusGeometry(0.84, 0.045, 6, 20);
+    this.parachuteCordGeo = new THREE.CylinderGeometry(0.014, 0.014, 1.25, 5);
+
+    const sharedTimeUniform = { uTime: { value: 0 } };
+    this.vfxShaderUniforms.push(sharedTimeUniform);
+
+    const fbmGlsl = `
+      float hash21(vec2 p) {
+        p = fract(p * vec2(123.34, 456.21));
+        p += dot(p, p + 45.32);
+        return fract(p.x * p.y);
+      }
+      float noise2d(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        float a = hash21(i);
+        float b = hash21(i + vec2(1.0, 0.0));
+        float c = hash21(i + vec2(0.0, 1.0));
+        float d = hash21(i + vec2(1.0, 1.0));
+        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+      }
+      float fbm(vec2 p) {
+        float v = 0.0;
+        float a = 0.5;
+        for (int i = 0; i < 4; i++) {
+          v += a * noise2d(p);
+          p *= 2.02;
+          a *= 0.5;
+        }
+        return v;
+      }
+    `;
+
+    this.tornadoOuterShaderMat = new THREE.ShaderMaterial({
+      uniforms: { uTime: sharedTimeUniform.uTime },
+      vertexShader: `
+        uniform float uTime;
+        varying vec2 vUv;
+        varying vec3 vNormalView;
+        void main() {
+          vUv = uv;
+          float swirl = uv.y * 14.0 - uTime * 16.0 + uv.x * 6.28318;
+          vec3 displaced = position + normal * (sin(swirl) * (0.03 + uv.y * 0.085));
+          vNormalView = normalize(normalMatrix * normal);
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(displaced, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform float uTime;
+        varying vec2 vUv;
+        varying vec3 vNormalView;
+        ${fbmGlsl}
+        void main() {
+          vec2 flowUv = vec2(vUv.x * 5.0 + vUv.y * 3.8 - uTime * 4.2, vUv.y * 3.6 - uTime * 2.4);
+          float streaks = fbm(flowUv);
+          float wisps = fbm(flowUv * 1.9 + vec2(-uTime * 2.1, uTime * 1.3));
+          float fresnel = pow(1.0 - abs(vNormalView.z), 1.45);
+          float band = smoothstep(0.0, 0.14, vUv.y) * smoothstep(1.0, 0.72, vUv.y);
+          float alpha = clamp((streaks * 0.65 + wisps * 0.45 + fresnel * 0.35) * band * 0.92, 0.0, 0.9);
+          vec3 deepWind = vec3(0.06, 0.48, 0.88);
+          vec3 mistCyan = vec3(0.45, 0.88, 0.99);
+          vec3 frostFoam = vec3(0.95, 0.99, 1.0);
+          vec3 col = mix(deepWind, mistCyan, streaks);
+          col = mix(col, frostFoam, smoothstep(0.55, 0.9, wisps + fresnel * 0.35));
+          gl_FragColor = vec4(col, alpha);
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
     });
-    this.hazardIceMat = new THREE.MeshStandardMaterial({
+
+    this.tornadoInnerShaderMat = new THREE.ShaderMaterial({
+      uniforms: { uTime: sharedTimeUniform.uTime },
+      vertexShader: `
+        uniform float uTime;
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          float wave = sin(uv.y * 18.0 - uTime * 22.0 + uv.x * 12.566) * 0.035;
+          vec3 displaced = position + normal * wave;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(displaced, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform float uTime;
+        varying vec2 vUv;
+        ${fbmGlsl}
+        void main() {
+          vec2 st = vec2(vUv.x * 4.0 + vUv.y * 5.0 - uTime * 6.0, vUv.y * 4.2 - uTime * 3.2);
+          float n = fbm(st);
+          float band = smoothstep(0.02, 0.2, vUv.y) * smoothstep(1.0, 0.65, vUv.y);
+          float alpha = smoothstep(0.28, 0.82, n) * band * 0.72;
+          vec3 col = mix(vec3(0.22, 0.78, 1.0), vec3(1.0, 1.0, 1.0), smoothstep(0.45, 0.85, n));
+          gl_FragColor = vec4(col, alpha);
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+    });
+
+    this.tornadoRibbonMat = new THREE.MeshBasicMaterial({
+      color: 0xe0f2fe,
+      transparent: true,
+      opacity: 0.78,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.tornadoDustRingMat = new THREE.MeshBasicMaterial({
+      color: 0xbae6fd,
+      transparent: true,
+      opacity: 0.56,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+
+    this.fireHazardShaderMat = new THREE.ShaderMaterial({
+      uniforms: { uTime: sharedTimeUniform.uTime },
+      vertexShader: `
+        uniform float uTime;
+        varying vec2 vUv;
+        varying vec3 vNormalView;
+        void main() {
+          vUv = uv;
+          float pulse = sin(position.x * 10.0 + uTime * 18.0) * cos(position.y * 10.0 - uTime * 15.0) * 0.028;
+          vec3 displaced = position + normal * pulse;
+          vNormalView = normalize(normalMatrix * normal);
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(displaced, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform float uTime;
+        varying vec2 vUv;
+        varying vec3 vNormalView;
+        ${fbmGlsl}
+        void main() {
+          float n = fbm(vUv * 4.5 + vec2(-uTime * 3.4, uTime * 2.1));
+          float rim = pow(1.0 - abs(vNormalView.z), 1.35);
+          vec3 core = vec3(1.0, 0.97, 0.68);
+          vec3 mid = vec3(1.0, 0.45, 0.05);
+          vec3 edge = vec3(0.88, 0.08, 0.02);
+          vec3 col = mix(core, mid, smoothstep(0.25, 0.75, n + rim * 0.35));
+          col = mix(col, edge, smoothstep(0.55, 1.0, rim + n * 0.25));
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `,
+    });
+
+    this.flameBreathShaderMat = new THREE.ShaderMaterial({
+      uniforms: { uTime: sharedTimeUniform.uTime },
+      vertexShader: `
+        uniform float uTime;
+        varying vec2 vUv;
+        varying vec3 vNormalView;
+        void main() {
+          vUv = uv;
+          float flicker = sin(uv.y * 10.0 - uTime * 28.0 + uv.x * 6.28318) * (0.02 + uv.y * 0.09);
+          vec3 displaced = position + normal * flicker;
+          vNormalView = normalize(normalMatrix * normal);
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(displaced, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform float uTime;
+        varying vec2 vUv;
+        varying vec3 vNormalView;
+        ${fbmGlsl}
+        void main() {
+          vec2 st = vec2(vUv.x * 4.0, vUv.y * 3.4 - uTime * 6.8);
+          float n = fbm(st);
+          float licks = fbm(st * 2.1 + vec2(1.4, -uTime * 4.0));
+          float tipFade = 1.0 - smoothstep(0.52, 0.98, vUv.y + (n - 0.5) * 0.36);
+          float mouthFade = smoothstep(0.0, 0.07, vUv.y);
+          float rim = 0.55 + 0.45 * abs(vNormalView.z);
+          float alpha = clamp((n * 0.72 + licks * 0.42) * tipFade * mouthFade * rim * 1.15, 0.0, 0.95);
+          vec3 whiteHot = vec3(1.0, 0.98, 0.75);
+          vec3 orangeFlame = vec3(1.0, 0.46, 0.04);
+          vec3 crimsonTip = vec3(0.92, 0.11, 0.02);
+          vec3 col = mix(whiteHot, orangeFlame, smoothstep(0.05, 0.52, vUv.y + (1.0 - licks) * 0.25));
+          col = mix(col, crimsonTip, smoothstep(0.48, 0.95, vUv.y));
+          gl_FragColor = vec4(col, alpha);
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+    });
+
+    this.flameBreathInnerMat = new THREE.MeshBasicMaterial({
+      color: 0xfef9c3,
+      transparent: true,
+      opacity: 0.88,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.flameBreathMuzzleMat = new THREE.MeshBasicMaterial({
+      color: 0xfacc15,
+      transparent: true,
+      opacity: 0.92,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+
+    this.hazardFireMat = new THREE.MeshStandardMaterial({
+      color: 0xf97316,
+      emissive: 0xef4444,
+      emissiveIntensity: 1.05,
+      roughness: 0.2,
+      transparent: true,
+      opacity: 0.85,
+    });
+    this.hazardFireCoreMat = new THREE.MeshBasicMaterial({
+      color: 0xfef9c3,
+    });
+    this.hazardFireTailMat = new THREE.MeshBasicMaterial({
+      color: 0xf97316,
+      transparent: true,
+      opacity: 0.62,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.hazardIceMat = new THREE.MeshPhysicalMaterial({
       color: 0x67e8f9,
       emissive: 0x0ea5e9,
-      emissiveIntensity: 0.85,
-      roughness: 0.18,
+      emissiveIntensity: 0.88,
+      roughness: 0.1,
+      metalness: 0.18,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.08,
+      transparent: true,
+      opacity: 0.88,
     });
+    this.hazardIceCoreMat = new THREE.MeshBasicMaterial({
+      color: 0xe0f2fe,
+    });
+    this.hazardEggShellMat = new THREE.MeshPhysicalMaterial({
+      map: eggTex,
+      color: 0xffffff,
+      emissive: 0xfef3c7,
+      emissiveIntensity: 0.12,
+      roughness: 0.2,
+      metalness: 0.04,
+      clearcoat: 0.92,
+      clearcoatRoughness: 0.14,
+      side: THREE.DoubleSide,
+    });
+    this.hazardEggYolkMat = new THREE.MeshBasicMaterial({
+      color: 0xfacc15,
+    });
+    this.featherWhiteMat = new THREE.MeshBasicMaterial({ color: 0xe0f2fe, side: THREE.DoubleSide });
+    this.featherBlueMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, side: THREE.DoubleSide });
+    this.ninjaSlashMat = new THREE.MeshBasicMaterial({
+      color: 0xef4444,
+      transparent: true,
+      opacity: 0.72,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.ninjaGlintMat = new THREE.MeshBasicMaterial({
+      color: 0xfef08a,
+      transparent: true,
+      opacity: 0.92,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.quadBeamMat = new THREE.MeshBasicMaterial({
+      color: 0xf97316,
+      transparent: true,
+      opacity: 0.78,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.parachuteCanopyMat = new THREE.MeshStandardMaterial({
+      color: 0x38bdf8,
+      emissive: 0x0369a1,
+      emissiveIntensity: 0.22,
+      roughness: 0.55,
+      side: THREE.DoubleSide,
+    });
+    this.parachuteStripeMat = new THREE.MeshStandardMaterial({
+      color: 0xfef08a,
+      emissive: 0xd97706,
+      emissiveIntensity: 0.25,
+      roughness: 0.45,
+    });
+    this.parachuteCordMat = new THREE.MeshStandardMaterial({
+      color: 0xe2e8f0,
+      roughness: 0.6,
+    });
+
+    // =========================================================================
+    // FLUJO DE LAVA FUNDIDA Y FUEGO VIVO ASCENDENTE (Niveles de Torre 10, 21, 32)
+    // =========================================================================
+    const lavaWaveGlsl = `
+      float lavaWave(float x, float z, float t) {
+        return sin(x * 0.68 + t * 2.15) * 0.085
+             + cos(x * 1.45 - t * 3.1 + z * 0.9) * 0.055
+             + sin(x * 2.6 + z * 1.4 + t * 4.2) * 0.025;
+      }
+    `;
+
+    this.towerLavaSurfaceGeo = new THREE.PlaneGeometry(21.8, 4.5, 56, 12);
+    this.towerLavaSurfaceGeo.rotateX(-Math.PI / 2);
+
+    this.towerLavaCurtainGeo = new THREE.PlaneGeometry(21.8, 16.0, 56, 18);
+    this.towerLavaCurtainGeo.translate(0, -8.0, 0);
+
+    this.towerFireRibbonGeo = new THREE.PlaneGeometry(21.8, 1.45, 64, 10);
+    this.towerFireRibbonGeo.translate(0, 0.62, 0);
+
+    this.towerLavaFluidShaderMat = new THREE.ShaderMaterial({
+      uniforms: { uTime: sharedTimeUniform.uTime },
+      vertexShader: `
+        uniform float uTime;
+        varying vec2 vUv;
+        varying vec3 vLocalPos;
+        ${lavaWaveGlsl}
+        void main() {
+          vUv = uv;
+          vec3 pos = position;
+          // Tanto la superficie (y == 0) como el borde superior de la cortina (y == 0) comparten la misma ola
+          float crestMask = smoothstep(-0.35, 0.02, pos.y);
+          pos.y += lavaWave(pos.x, pos.z, uTime) * crestMask;
+          vLocalPos = pos;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform float uTime;
+        varying vec2 vUv;
+        varying vec3 vLocalPos;
+        ${fbmGlsl}
+        void main() {
+          vec2 flowUv = vec2(vLocalPos.x * 0.24 + uTime * 0.14, vLocalPos.y * 0.34 - uTime * 0.38 + vLocalPos.z * 0.26);
+          vec2 warp = vec2(fbm(flowUv * 1.5), fbm(flowUv * 1.5 + vec2(4.2, -1.9)));
+          float magma = fbm(flowUv * 2.2 + warp * 1.35 + vec2(0.0, -uTime * 0.24));
+          float cells = fbm(flowUv * 4.4 - warp * 1.15 + vec2(uTime * 0.12, -uTime * 0.48));
+          float crestGlow = smoothstep(-1.8, 0.12, vLocalPos.y);
+          float heat = clamp(magma * 0.72 + cells * 0.45 + crestGlow * 0.36, 0.0, 1.0);
+
+          vec3 crust = vec3(0.24, 0.03, 0.01);
+          vec3 moltenRed = vec3(0.86, 0.16, 0.02);
+          vec3 moltenOrange = vec3(1.0, 0.46, 0.05);
+          vec3 whiteHot = vec3(1.0, 0.92, 0.56);
+
+          vec3 col = mix(crust, moltenRed, smoothstep(0.22, 0.52, heat));
+          col = mix(col, moltenOrange, smoothstep(0.48, 0.78, heat));
+          col = mix(col, whiteHot, smoothstep(0.76, 0.98, heat));
+          // Oscurece levemente hacia las profundidades para enfatizar que la lava arde desde abajo
+          float depthFade = mix(0.58, 1.12, smoothstep(-10.0, 0.1, vLocalPos.y));
+          gl_FragColor = vec4(col * depthFade, 1.0);
+        }
+      `,
+      side: THREE.DoubleSide,
+    });
+
+    this.towerLiveFireShaderMat = new THREE.ShaderMaterial({
+      uniforms: { uTime: sharedTimeUniform.uTime },
+      vertexShader: `
+        uniform float uTime;
+        varying vec2 vUv;
+        varying vec3 vLocalPos;
+        ${lavaWaveGlsl}
+        void main() {
+          vUv = uv;
+          vec3 pos = position;
+          float wave = lavaWave(pos.x, pos.z, uTime);
+          pos.y += wave * (1.0 - uv.y * 0.45);
+          // Ondulación lateral viva conforme sube la flama sin tapar la vista frontal
+          pos.z += sin(pos.x * 1.3 + uTime * 5.6 + uv.y * 4.2) * (0.14 * uv.y);
+          pos.x += cos(uv.y * 5.0 - uTime * 7.2 + pos.x * 0.8) * (0.09 * uv.y);
+          vLocalPos = pos;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform float uTime;
+        varying vec2 vUv;
+        varying vec3 vLocalPos;
+        ${fbmGlsl}
+        void main() {
+          vec2 uv1 = vec2(vLocalPos.x * 0.48 + sin(vUv.y * 4.0 - uTime * 3.2) * 0.16, vUv.y * 2.15 - uTime * 2.75);
+          vec2 uv2 = vec2(vLocalPos.x * 0.92 - uTime * 0.28, vUv.y * 3.4 - uTime * 4.1);
+          float n1 = fbm(uv1);
+          float n2 = fbm(uv2);
+          float tongues = n1 * 0.65 + n2 * 0.45;
+          // Se desvanece suavemente a transparente mucho antes del tope para nunca tapar la cámara
+          float edgeMask = smoothstep(0.0, 0.14, vUv.x) * smoothstep(1.0, 0.86, vUv.x);
+          float vertFade = smoothstep(0.0, 0.16, vUv.y) * pow(max(0.0, 1.0 - vUv.y), 1.65);
+          float flame = smoothstep(0.32 + vUv.y * 0.36, 0.84, tongues) * vertFade * edgeMask;
+
+          vec3 baseOrange = vec3(1.0, 0.32, 0.02);
+          vec3 goldCore = vec3(1.0, 0.72, 0.12);
+          vec3 hotTip = vec3(1.0, 0.96, 0.68);
+          vec3 col = mix(baseOrange, goldCore, smoothstep(0.25, 0.68, tongues));
+          col = mix(col, hotTip, smoothstep(0.68, 0.95, tongues) * (1.0 - vUv.y * 0.75));
+          gl_FragColor = vec4(col, clamp(flame * 0.92, 0.0, 0.9));
+        }
+      `,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+
+    this.disposableGeometries.push(
+      this.hazardFireCoreGeo,
+      this.hazardFireShellGeo,
+      this.hazardFireTailGeo,
+      this.hazardIceLanceGeo,
+      this.hazardIceCoreGeo,
+      this.hazardEggShellGeo,
+      this.hazardEggHalfGeo,
+      this.tornadoOuterGeo,
+      this.tornadoInnerGeo,
+      this.tornadoRibbonGeo1,
+      this.tornadoRibbonGeo2,
+      this.tornadoDustRingGeo,
+      this.flameBreathOuterGeo,
+      this.flameBreathInnerGeo,
+      this.flameBreathMuzzleGeo,
+      this.featherGeo,
+      this.shockRingGeo,
+      this.ninjaSlashGeo,
+      this.ninjaGlintGeo,
+      this.quadBeamGeo,
+      this.parachuteCanopyGeo,
+      this.parachuteBandGeo,
+      this.parachuteCordGeo,
+      this.towerLavaSurfaceGeo,
+      this.towerLavaCurtainGeo,
+      this.towerFireRibbonGeo
+    );
+    this.disposableMaterials.push(
+      this.hazardFireMat,
+      this.fireHazardShaderMat,
+      this.hazardFireCoreMat,
+      this.hazardFireTailMat,
+      this.hazardIceMat,
+      this.hazardIceCoreMat,
+      this.hazardEggShellMat,
+      this.hazardEggYolkMat,
+      this.tornadoOuterShaderMat,
+      this.tornadoInnerShaderMat,
+      this.tornadoRibbonMat,
+      this.tornadoDustRingMat,
+      this.flameBreathShaderMat,
+      this.flameBreathInnerMat,
+      this.flameBreathMuzzleMat,
+      this.featherWhiteMat,
+      this.featherBlueMat,
+      this.ninjaSlashMat,
+      this.ninjaGlintMat,
+      this.quadBeamMat,
+      this.parachuteCanopyMat,
+      this.parachuteStripeMat,
+      this.parachuteCordMat,
+      this.towerLavaFluidShaderMat,
+      this.towerLiveFireShaderMat
+    );
 
     const waterProjMat = new THREE.MeshPhysicalMaterial({
       color: 0x38bdf8,
@@ -2723,7 +3709,7 @@ export class SnowBrosEngine {
   }
 
   private buildAlpineBackdrop(): void {
-    // 1) Domo Celestial Procedural con Gradiente y Bandas de Aurora / Calor / Tormenta
+    // 1) Domo Celestial Procedural con Gradiente y Bandas Dobles de Aurora Boreal / Sol / Canopy
     const skyGeo = new THREE.SphereGeometry(92, 28, 18);
     this.skyDomeMat = new THREE.ShaderMaterial({
       side: THREE.BackSide,
@@ -2731,10 +3717,11 @@ export class SnowBrosEngine {
       fog: false,
       uniforms: {
         uTime: { value: 0 },
-        uZenith: { value: new THREE.Color('#091934') },
-        uHorizon: { value: new THREE.Color('#1f4e78') },
-        uAurora: { value: new THREE.Color('#38bdf8') },
-        uAuroraAmp: { value: 0.55 },
+        uZenith: { value: new THREE.Color('#132c52') },
+        uHorizon: { value: new THREE.Color('#d97706') },
+        uAurora: { value: new THREE.Color('#fde68a') },
+        uAurora2: { value: new THREE.Color('#f59e0b') },
+        uAuroraAmp: { value: 0.45 },
       },
       vertexShader: `
         varying vec3 vWorldDir;
@@ -2750,16 +3737,19 @@ export class SnowBrosEngine {
         uniform vec3 uZenith;
         uniform vec3 uHorizon;
         uniform vec3 uAurora;
+        uniform vec3 uAurora2;
         uniform float uAuroraAmp;
         void main() {
           float h = clamp(vWorldDir.y * 1.45 + 0.12, 0.0, 1.0);
           vec3 col = mix(uHorizon, uZenith, pow(h, 0.72));
 
-          float wave1 = sin(vWorldDir.x * 5.2 + uTime * 0.45 + sin(vWorldDir.z * 3.0) * 1.3);
-          float wave2 = cos(vWorldDir.x * 9.0 - uTime * 0.65);
-          float bandMask = smoothstep(0.06, 0.34, vWorldDir.y) * smoothstep(0.74, 0.25, vWorldDir.y);
-          float ribbon = smoothstep(0.15, 0.95, (wave1 * 0.62 + wave2 * 0.38) * 0.5 + 0.5);
-          col += uAurora * (bandMask * ribbon * uAuroraAmp);
+          float wave1 = sin(vWorldDir.x * 5.2 + uTime * 0.55 + sin(vWorldDir.z * 3.0) * 1.4);
+          float wave2 = cos(vWorldDir.x * 9.6 - uTime * 0.75);
+          float bandMask = smoothstep(0.04, 0.34, vWorldDir.y) * smoothstep(0.82, 0.24, vWorldDir.y);
+          float ribbon1 = smoothstep(0.12, 0.95, (wave1 * 0.62 + wave2 * 0.38) * 0.5 + 0.5);
+          float ribbon2 = smoothstep(0.2, 0.96, (sin(vWorldDir.x * 7.4 - uTime * 0.48 + 1.4) * 0.55 + cos(vWorldDir.z * 4.5 + uTime * 0.6) * 0.45) * 0.5 + 0.5);
+          col += uAurora * (bandMask * ribbon1 * uAuroraAmp);
+          col += uAurora2 * (bandMask * ribbon2 * uAuroraAmp * 0.75);
 
           gl_FragColor = vec4(col, 1.0);
         }
@@ -2921,35 +3911,334 @@ export class SnowBrosEngine {
     this.disposableGeometries.push(parapetGeo, parapetTrimGeo);
 
     // ========================================================================
-    // ISLA 1: ARCHIPIÉLAGO GLACIAL (Pinos oscilantes, cascadas, cristales, faroles)
+    // ISLA 1: DESIERTO DORADO (Pirámides, dunas, palmeras, cactus y obeliscos solares)
     // ========================================================================
-    this.iceIslandGroup = new THREE.Group();
-    this.worldGroup.add(this.iceIslandGroup);
+    this.desertIslandGroup = new THREE.Group();
+    this.worldGroup.add(this.desertIslandGroup);
 
-    const icePeakMat = new THREE.MeshStandardMaterial({ color: 0x20426e, roughness: 0.9, flatShading: true });
-    const iceCapMat = new THREE.MeshStandardMaterial({ color: 0xe0f2fe, roughness: 0.55, flatShading: true });
-    const pineWoodMat = new THREE.MeshStandardMaterial({ color: 0x5c3a21, roughness: 0.88 });
-    const pineLeafMat = new THREE.MeshStandardMaterial({ color: 0x0f5132, roughness: 0.75, flatShading: true });
-    const pineSnowMat = new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.5, flatShading: true });
-    const iceCrystalMat = new THREE.MeshPhysicalMaterial({
-      color: 0x67e8f9,
-      emissive: 0x0284c7,
+    const sandstoneMat = new THREE.MeshStandardMaterial({ color: 0xd99b52, roughness: 0.85, flatShading: true });
+    const duneMat = new THREE.MeshStandardMaterial({ color: 0xe6b467, roughness: 0.9 });
+    const goldCapMat = new THREE.MeshStandardMaterial({
+      color: 0xfacc15,
+      emissive: 0xd97706,
+      emissiveIntensity: 0.45,
+      roughness: 0.22,
+      metalness: 0.78,
+    });
+    const palmTrunkMat = new THREE.MeshStandardMaterial({ color: 0x784b26, roughness: 0.88 });
+    const palmLeafMat = new THREE.MeshStandardMaterial({ color: 0x2f855a, roughness: 0.65, flatShading: true });
+    const cactusMat = new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.7 });
+    const sunOrbMat = new THREE.MeshBasicMaterial({ color: 0xfef08a, transparent: true, opacity: 0.85 });
+    const oasisMat = new THREE.MeshStandardMaterial({
+      color: 0x06b6d4,
+      emissive: 0x0891b2,
       emissiveIntensity: 0.45,
       roughness: 0.15,
+      metalness: 0.25,
+    });
+    this.disposableMaterials.push(
+      sandstoneMat,
+      duneMat,
+      goldCapMat,
+      palmTrunkMat,
+      palmLeafMat,
+      cactusMat,
+      sunOrbMat,
+      oasisMat
+    );
+
+    const pyramids = [
+      { x: -24, z: -26, r: 13, h: 17 },
+      { x: -6, z: -32, r: 16, h: 22 },
+      { x: 13, z: -28, r: 14, h: 19 },
+      { x: 28, z: -22, r: 11, h: 15 },
+    ];
+    for (const p of pyramids) {
+      const pg = new THREE.Group();
+      const bodyGeo = new THREE.ConeGeometry(p.r, p.h, 4);
+      const body = new THREE.Mesh(bodyGeo, sandstoneMat);
+      body.rotation.y = Math.PI / 4;
+      body.position.y = p.h * 0.46 - 0.35;
+      const capGeo = new THREE.ConeGeometry(p.r * 0.24, p.h * 0.24, 4);
+      const cap = new THREE.Mesh(capGeo, goldCapMat);
+      cap.rotation.y = Math.PI / 4;
+      cap.position.y = p.h * 0.84 - 0.35;
+      pg.add(body, cap);
+      pg.position.set(p.x, 0, p.z);
+      this.desertIslandGroup.add(pg);
+      this.disposableGeometries.push(bodyGeo, capGeo);
+    }
+
+    const duneGeo = new THREE.SphereGeometry(9, 16, 10);
+    const oasisGeo = new THREE.CircleGeometry(6.5, 24);
+    const obeliskGeo = new THREE.CylinderGeometry(0.45, 0.78, 7.5, 4);
+    const palmSegGeo = new THREE.CylinderGeometry(0.16, 0.24, 1.35, 7);
+    const frondGeo = new THREE.ConeGeometry(0.45, 2.2, 5);
+    const cactusBodyGeo = new THREE.CylinderGeometry(0.24, 0.26, 2.5, 8);
+    const cactusArmGeo = new THREE.CylinderGeometry(0.15, 0.16, 0.95, 7);
+    const sunRingGeo = new THREE.TorusGeometry(1.4, 0.1, 8, 24);
+    this.disposableGeometries.push(duneGeo, oasisGeo, obeliskGeo, palmSegGeo, frondGeo, cactusBodyGeo, cactusArmGeo, sunRingGeo);
+
+    for (let i = 0; i < 6; i++) {
+      const dune = new THREE.Mesh(duneGeo, duneMat);
+      dune.scale.set(2.2, 0.36 + (i % 2) * 0.14, 1.1);
+      dune.position.set(-34 + i * 13.5, -0.5, -14 - (i % 3) * 4.5);
+      this.desertIslandGroup.add(dune);
+    }
+
+    const oasis = new THREE.Mesh(oasisGeo, oasisMat);
+    oasis.rotation.x = -Math.PI / 2;
+    oasis.scale.set(1.9, 0.85, 1);
+    oasis.position.set(0, -0.31, -10.5);
+    this.desertIslandGroup.add(oasis);
+
+    for (const ox of [-14.5, 14.5]) {
+      const ob = new THREE.Mesh(obeliskGeo, sandstoneMat);
+      ob.position.set(ox, 3.4, -14.5);
+      ob.rotation.y = Math.PI / 4;
+      const sunRing = new THREE.Mesh(sunRingGeo, goldCapMat);
+      sunRing.position.set(ox, 8.3, -14.5);
+      this.desertIslandGroup.add(ob, sunRing);
+      this.floatingProps.push({
+        mesh: sunRing,
+        baseY: 8.3,
+        amp: 0.35,
+        speed: 1.8,
+        rotSpeed: 1.2 * Math.sign(ox),
+        phase: ox * 0.2,
+      });
+    }
+
+    for (let i = 0; i < 10; i++) {
+      const palm = new THREE.Group();
+      for (let s = 0; s < 3; s++) {
+        const seg = new THREE.Mesh(palmSegGeo, palmTrunkMat);
+        seg.position.set(s * 0.14, 0.65 + s * 1.18, 0);
+        seg.rotation.z = -s * 0.12;
+        palm.add(seg);
+      }
+      for (let f = 0; f < 6; f++) {
+        const frond = new THREE.Mesh(frondGeo, palmLeafMat);
+        const ang = (f / 6) * Math.PI * 2;
+        frond.position.set(0.35 + Math.cos(ang) * 0.9, 3.85, Math.sin(ang) * 0.9);
+        frond.rotation.z = -Math.cos(ang) * 1.15;
+        frond.rotation.x = Math.sin(ang) * 1.15;
+        palm.add(frond);
+      }
+      const px = -24 + i * 5.4 + (i % 2 === 0 ? -0.4 : 0.6);
+      const pz = -8.2 - (i % 3) * 3.4;
+      palm.position.set(px, -0.35, pz);
+      palm.scale.setScalar(0.78 + (i % 3) * 0.22);
+      this.desertIslandGroup.add(palm);
+      this.swayingProps.push({
+        mesh: palm,
+        baseRotZ: 0,
+        speed: 1.4 + (i % 3) * 0.3,
+        amp: 0.055,
+        phase: i * 0.8,
+      });
+    }
+
+    for (let i = 0; i < 8; i++) {
+      const cactus = new THREE.Group();
+      const main = new THREE.Mesh(cactusBodyGeo, cactusMat);
+      main.position.y = 1.25;
+      const armL = new THREE.Mesh(cactusArmGeo, cactusMat);
+      armL.position.set(-0.42, 1.55, 0);
+      armL.rotation.z = 0.55;
+      const armR = new THREE.Mesh(cactusArmGeo, cactusMat);
+      armR.position.set(0.42, 1.3, 0);
+      armR.rotation.z = -0.55;
+      cactus.add(main, armL, armR);
+      cactus.position.set(-21 + i * 6.0, -0.35, -6.2 - (i % 2) * 2.4);
+      cactus.scale.setScalar(0.75 + (i % 3) * 0.18);
+      this.desertIslandGroup.add(cactus);
+    }
+
+    this.pulseMaterials.push({ mat: goldCapMat, baseIntensity: 0.55, speed: 2.5, phase: 0.3 });
+
+    // ========================================================================
+    // ISLA 2: JUNGLA ESMERALDA (Templos mayas, cascada selvática, canopy y luciérnagas)
+    // ========================================================================
+    this.jungleIslandGroup = new THREE.Group();
+    this.jungleIslandGroup.visible = false;
+    this.worldGroup.add(this.jungleIslandGroup);
+
+    const templeStoneMat = new THREE.MeshStandardMaterial({ color: 0x3b5344, roughness: 0.85, flatShading: true });
+    const templeMossMat = new THREE.MeshStandardMaterial({ color: 0x16a34a, roughness: 0.72, flatShading: true });
+    const jadeMat = new THREE.MeshPhysicalMaterial({
+      color: 0x34d399,
+      emissive: 0x10b981,
+      emissiveIntensity: 0.85,
+      roughness: 0.15,
+      clearcoat: 1.0,
+    });
+    const canopyMat = new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.74, flatShading: true });
+    const jungleTrunkMat = new THREE.MeshStandardMaterial({ color: 0x5c3a21, roughness: 0.9 });
+    const jungleFallMat = new THREE.MeshBasicMaterial({ color: 0x5eead4, transparent: true, opacity: 0.62 });
+    const fireflyMat = new THREE.MeshBasicMaterial({ color: 0xd9f99d, transparent: true, opacity: 0.9 });
+    this.disposableMaterials.push(
+      templeStoneMat,
+      templeMossMat,
+      jadeMat,
+      canopyMat,
+      jungleTrunkMat,
+      jungleFallMat,
+      fireflyMat
+    );
+
+    const ziggurats = [
+      { x: -22, z: -26, s: 1.3 },
+      { x: 0, z: -31, s: 1.65 },
+      { x: 22, z: -25, s: 1.3 },
+    ];
+    const zigTier1Geo = new THREE.BoxGeometry(11, 4.2, 9);
+    const zigTier2Geo = new THREE.BoxGeometry(7.8, 3.8, 6.4);
+    const zigTier3Geo = new THREE.BoxGeometry(4.6, 3.4, 4.0);
+    const zigGemGeo = new THREE.OctahedronGeometry(1.1, 0);
+    const jungleTrunkGeo = new THREE.CylinderGeometry(0.28, 0.45, 5.2, 7);
+    const jungleLeafDomeGeo = new THREE.DodecahedronGeometry(2.3, 0);
+    const jungleFallGeo = new THREE.BoxGeometry(2.2, 13.5, 0.45);
+    const fernLeafGeo = new THREE.ConeGeometry(0.55, 2.0, 5);
+    const fireflyGeo = new THREE.SphereGeometry(0.22, 8, 8);
+    this.disposableGeometries.push(
+      zigTier1Geo,
+      zigTier2Geo,
+      zigTier3Geo,
+      zigGemGeo,
+      jungleTrunkGeo,
+      jungleLeafDomeGeo,
+      jungleFallGeo,
+      fernLeafGeo,
+      fireflyGeo
+    );
+
+    for (let i = 0; i < ziggurats.length; i++) {
+      const z = ziggurats[i];
+      const zg = new THREE.Group();
+      const t1 = new THREE.Mesh(zigTier1Geo, templeStoneMat);
+      t1.position.y = 1.8;
+      const t2 = new THREE.Mesh(zigTier2Geo, templeMossMat);
+      t2.position.y = 5.6;
+      const t3 = new THREE.Mesh(zigTier3Geo, templeStoneMat);
+      t3.position.y = 9.0;
+      const gem = new THREE.Mesh(zigGemGeo, jadeMat);
+      gem.position.y = 12.2;
+      zg.add(t1, t2, t3, gem);
+      zg.position.set(z.x, 0, z.z);
+      zg.scale.setScalar(z.s);
+      this.jungleIslandGroup.add(zg);
+      this.floatingProps.push({
+        mesh: gem,
+        baseY: 12.2,
+        amp: 0.35,
+        speed: 1.9,
+        rotSpeed: 1.2,
+        phase: i * 1.4,
+      });
+    }
+
+    for (const fx of [-11.5, 11.5]) {
+      const jFall = new THREE.Mesh(jungleFallGeo, jungleFallMat);
+      jFall.position.set(fx, 6.2, -19.5);
+      this.jungleIslandGroup.add(jFall);
+    }
+    this.pulseMaterials.push({ mat: jungleFallMat, baseIntensity: 0.62, speed: 3.6, phase: 0.5 });
+
+    for (let i = 0; i < 16; i++) {
+      const tree = new THREE.Group();
+      const tr = new THREE.Mesh(jungleTrunkGeo, jungleTrunkMat);
+      tr.position.y = 2.4;
+      const dome1 = new THREE.Mesh(jungleLeafDomeGeo, canopyMat);
+      dome1.position.set(0, 5.2, 0);
+      dome1.scale.set(1.25, 0.72, 1.1);
+      const dome2 = new THREE.Mesh(jungleLeafDomeGeo, templeMossMat);
+      dome2.position.set(0.9 * (i % 2 === 0 ? 1 : -1), 4.6, 0.3);
+      dome2.scale.set(0.85, 0.62, 0.85);
+      tree.add(tr, dome1, dome2);
+      tree.position.set(-28 + i * 3.7, -0.35, -8.5 - (i % 4) * 3.0);
+      tree.scale.setScalar(0.82 + (i % 3) * 0.25);
+      this.jungleIslandGroup.add(tree);
+      this.swayingProps.push({
+        mesh: tree,
+        baseRotZ: 0,
+        speed: 1.2 + (i % 3) * 0.25,
+        amp: 0.04,
+        phase: i * 0.65,
+      });
+    }
+
+    for (let i = 0; i < 12; i++) {
+      const fern = new THREE.Group();
+      for (let f = 0; f < 5; f++) {
+        const leaf = new THREE.Mesh(fernLeafGeo, templeMossMat);
+        const a = (f / 5) * Math.PI * 2;
+        leaf.position.set(Math.cos(a) * 0.55, 0.7, Math.sin(a) * 0.55);
+        leaf.rotation.z = -Math.cos(a) * 0.85;
+        leaf.rotation.x = Math.sin(a) * 0.85;
+        fern.add(leaf);
+      }
+      fern.position.set(-22 + i * 4.0, -0.35, -5.8 - (i % 2) * 1.8);
+      this.jungleIslandGroup.add(fern);
+    }
+
+    for (let i = 0; i < 12; i++) {
+      const fly = new THREE.Mesh(fireflyGeo, fireflyMat);
+      const baseY = 2.2 + (i % 5) * 2.1;
+      fly.position.set(-18 + i * 3.3, baseY, -7.5 - (i % 3) * 3.2);
+      this.jungleIslandGroup.add(fly);
+      this.floatingProps.push({
+        mesh: fly,
+        baseY,
+        amp: 0.75,
+        speed: 2.2 + (i % 3) * 0.4,
+        rotSpeed: 1.5,
+        phase: i * 0.9,
+      });
+    }
+    this.pulseMaterials.push({ mat: jadeMat, baseIntensity: 0.95, speed: 2.7, phase: 0.2 });
+
+    // ========================================================================
+    // ISLA 3: MONTAÑAS DE NIEVE CON AURORA BOREAL Y TRUENOS EN EL CIELO
+    // ========================================================================
+    this.iceIslandGroup = new THREE.Group();
+    this.iceIslandGroup.visible = false;
+    this.worldGroup.add(this.iceIslandGroup);
+
+    const icePeakMat = new THREE.MeshStandardMaterial({ color: 0x1e3a5f, roughness: 0.9, flatShading: true });
+    const iceCapMat = new THREE.MeshStandardMaterial({ color: 0xe0f2fe, roughness: 0.52, flatShading: true });
+    const pineWoodMat = new THREE.MeshStandardMaterial({ color: 0x4a2f1d, roughness: 0.88 });
+    const pineLeafMat = new THREE.MeshStandardMaterial({ color: 0x0f5132, roughness: 0.75, flatShading: true });
+    const pineSnowMat = new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.48, flatShading: true });
+    const iceCrystalMat = new THREE.MeshPhysicalMaterial({
+      color: 0x67e8f9,
+      emissive: 0x2dd4bf,
+      emissiveIntensity: 0.65,
+      roughness: 0.14,
       clearcoat: 1.0,
       transparent: true,
-      opacity: 0.88,
+      opacity: 0.9,
     });
-    const waterfallMat = new THREE.MeshBasicMaterial({
-      color: 0x7dd3fc,
-      transparent: true,
-      opacity: 0.58,
-    });
-    const lanternMat = new THREE.MeshStandardMaterial({
-      color: 0xfef08a,
-      emissive: 0xf59e0b,
-      emissiveIntensity: 1.3,
+    const waterfallMat = new THREE.MeshBasicMaterial({ color: 0x7dd3fc, transparent: true, opacity: 0.6 });
+    const runeRingMat = new THREE.MeshStandardMaterial({
+      color: 0x5eead4,
+      emissive: 0x14b8a6,
+      emissiveIntensity: 1.35,
       roughness: 0.2,
+    });
+    const boltMat = new THREE.MeshBasicMaterial({
+      color: 0xe0f2fe,
+      transparent: true,
+      opacity: 0.95,
+      depthWrite: false,
+      fog: false,
+    });
+    this.skyLightningMat = new THREE.MeshBasicMaterial({
+      color: 0xcffafe,
+      transparent: true,
+      opacity: 0.0,
+      depthWrite: false,
+      fog: false,
     });
     this.disposableMaterials.push(
       icePeakMat,
@@ -2959,14 +4248,53 @@ export class SnowBrosEngine {
       pineSnowMat,
       iceCrystalMat,
       waterfallMat,
-      lanternMat
+      runeRingMat,
+      boltMat,
+      this.skyLightningMat
     );
+
+    const lightningFlashGeo = new THREE.PlaneGeometry(118, 52);
+    this.disposableGeometries.push(lightningFlashGeo);
+    const flashPlane = new THREE.Mesh(lightningFlashGeo, this.skyLightningMat);
+    flashPlane.position.set(0, 14, -46);
+    this.iceIslandGroup.add(flashPlane);
+
+    // Rayos 3D ramificados detrás de las montañas nevadas
+    const boltSegGeo = new THREE.CylinderGeometry(0.14, 0.14, 3.6, 6);
+    this.disposableGeometries.push(boltSegGeo);
+    for (let b = 0; b < 4; b++) {
+      const boltGroup = new THREE.Group();
+      const bx = -18 + b * 12;
+      let curX = 0;
+      let curY = 23;
+      for (let s = 0; s < 5; s++) {
+        const seg = new THREE.Mesh(boltSegGeo, boltMat);
+        const dx = (s % 2 === 0 ? 1 : -1) * (1.1 + (b % 2) * 0.4);
+        const dy = -3.1;
+        seg.position.set(curX + dx * 0.5, curY + dy * 0.5, 0);
+        seg.rotation.z = Math.atan2(dx, -dy);
+        boltGroup.add(seg);
+        if (s === 2) {
+          const branch = new THREE.Mesh(boltSegGeo, boltMat);
+          branch.scale.set(0.65, 0.72, 0.65);
+          branch.position.set(curX - dx * 0.6, curY - 1.2, 0);
+          branch.rotation.z = -0.65 * Math.sign(dx);
+          boltGroup.add(branch);
+        }
+        curX += dx;
+        curY += dy;
+      }
+      boltGroup.position.set(bx, 0, -29 - (b % 2) * 5);
+      boltGroup.visible = false;
+      this.iceIslandGroup.add(boltGroup);
+      this.lightningBolts.push(boltGroup);
+    }
 
     const icePeaks = [
       { x: -26, z: -24, r: 12, h: 21 },
-      { x: -11, z: -31, r: 15, h: 26 },
-      { x: 6, z: -28, r: 13, h: 23 },
-      { x: 24, z: -22, r: 12, h: 20 },
+      { x: -11, z: -31, r: 15, h: 27 },
+      { x: 6, z: -28, r: 13.5, h: 24 },
+      { x: 24, z: -22, r: 12, h: 21 },
       { x: -35, z: -15, r: 10, h: 16 },
       { x: 35, z: -15, r: 10, h: 17 },
       { x: -3, z: -20, r: 8.5, h: 14 },
@@ -2992,9 +4320,8 @@ export class SnowBrosEngine {
     const tierCapGeo = new THREE.ConeGeometry(0.5, 0.85, 6);
     const shardGeo = new THREE.OctahedronGeometry(0.75, 0);
     const fallGeo = new THREE.BoxGeometry(1.4, 11.5, 0.35);
-    const lanternPostGeo = new THREE.CylinderGeometry(0.06, 0.08, 1.4, 6);
-    const lanternOrbGeo = new THREE.SphereGeometry(0.22, 10, 8);
-    this.disposableGeometries.push(trunkGeo, tier1Geo, tier2Geo, tierCapGeo, shardGeo, fallGeo, lanternPostGeo, lanternOrbGeo);
+    const runeRingGeo = new THREE.TorusGeometry(2.1, 0.1, 8, 28);
+    this.disposableGeometries.push(trunkGeo, tier1Geo, tier2Geo, tierCapGeo, shardGeo, fallGeo, runeRingGeo);
 
     for (let i = 0; i < 18; i++) {
       const tree = new THREE.Group();
@@ -3015,8 +4342,8 @@ export class SnowBrosEngine {
       this.swayingProps.push({
         mesh: tree,
         baseRotZ: 0,
-        speed: 1.6 + (i % 4) * 0.25,
-        amp: 0.045,
+        speed: 1.8 + (i % 4) * 0.3,
+        amp: 0.055,
         phase: i * 0.7,
       });
     }
@@ -3044,196 +4371,16 @@ export class SnowBrosEngine {
       });
     }
 
-    for (const lx of [-13.5, -7.5, 0, 7.5, 13.5]) {
-      const post = new THREE.Mesh(lanternPostGeo, pineWoodMat);
-      post.position.set(lx, 0.35, -6.2);
-      const orb = new THREE.Mesh(lanternOrbGeo, lanternMat);
-      orb.position.set(lx, 1.15, -6.2);
-      this.iceIslandGroup.add(post, orb);
-    }
-    this.pulseMaterials.push({ mat: lanternMat, baseIntensity: 1.25, speed: 3.2, phase: 1.0 });
-
-    // ========================================================================
-    // ISLA 2: ARCHIPIÉLAGO VOLCÁNICO (Volcanes activos, plumas de lava, monolitos)
-    // ========================================================================
-    this.volcanoIslandGroup = new THREE.Group();
-    this.volcanoIslandGroup.visible = false;
-    this.worldGroup.add(this.volcanoIslandGroup);
-
-    const basaltMat = new THREE.MeshStandardMaterial({ color: 0x2b1d24, roughness: 0.88, flatShading: true });
-    const magmaMat = new THREE.MeshStandardMaterial({
-      color: 0xff7b1c,
-      emissive: 0xea580c,
-      emissiveIntensity: 1.5,
-      roughness: 0.25,
-    });
-    const plumeMat = new THREE.MeshBasicMaterial({
-      color: 0xfdba74,
-      transparent: true,
-      opacity: 0.68,
-    });
-    this.disposableMaterials.push(basaltMat, magmaMat, plumeMat);
-
-    const volcanoes = [
-      { x: -24, z: -24, r: 12, h: 17 },
-      { x: -8, z: -30, r: 14, h: 21 },
-      { x: 10, z: -27, r: 12.5, h: 19 },
-      { x: 25, z: -21, r: 11, h: 16 },
-      { x: -34, z: -15, r: 9.5, h: 14 },
-      { x: 34, z: -15, r: 9.5, h: 14 },
-    ];
-    const craterRingGeo = new THREE.TorusGeometry(2.0, 0.45, 8, 14);
-    const plumeGeo = new THREE.SphereGeometry(1.1, 10, 8);
-    const riverGeo = new THREE.PlaneGeometry(3.2, 46);
-    const monoGeo = new THREE.OctahedronGeometry(0.9, 0);
-    this.disposableGeometries.push(craterRingGeo, plumeGeo, riverGeo, monoGeo);
-
-    for (let i = 0; i < volcanoes.length; i++) {
-      const v = volcanoes[i];
-      const vg = new THREE.Group();
-      const bodyGeo = new THREE.ConeGeometry(v.r, v.h, 7, 1, false);
-      const body = new THREE.Mesh(bodyGeo, basaltMat);
-      body.position.y = v.h * 0.45 - 0.35;
-
-      const rim = new THREE.Mesh(craterRingGeo, magmaMat);
-      rim.rotation.x = Math.PI / 2;
-      rim.position.y = v.h * 0.86;
-      rim.scale.setScalar(v.r * 0.14);
-
-      vg.add(body, rim);
-      vg.position.set(v.x, 0, v.z);
-      this.volcanoIslandGroup.add(vg);
-      this.disposableGeometries.push(bodyGeo);
-
-      for (let p = 0; p < 2; p++) {
-        const plume = new THREE.Mesh(plumeGeo, plumeMat);
-        const baseY = v.h * 0.92;
-        plume.position.set(v.x + (p - 0.5) * 0.9, baseY, v.z);
-        this.volcanoIslandGroup.add(plume);
-        this.lavaPlumes.push({
-          mesh: plume,
-          baseY,
-          speed: 2.2 + i * 0.3,
-          phase: i * 1.4 + p * 2.1,
-        });
-      }
-    }
-
-    for (const rx of [-12, 0, 12]) {
-      const river = new THREE.Mesh(riverGeo, magmaMat);
-      river.rotation.x = -Math.PI / 2;
-      river.rotation.z = rx * 0.025;
-      river.position.set(rx, -0.31, -18);
-      this.volcanoIslandGroup.add(river);
-    }
-
-    for (let i = 0; i < 6; i++) {
-      const mono = new THREE.Group();
-      const rock = new THREE.Mesh(monoGeo, basaltMat);
-      rock.scale.set(0.85, 1.8, 0.85);
-      const vein = new THREE.Mesh(monoGeo, magmaMat);
-      vein.scale.set(0.92, 0.3, 0.92);
-      mono.add(rock, vein);
-      const baseY = 3.0 + (i % 3) * 3.0;
-      mono.position.set(-15.5 + i * 6.2, baseY, -9.5 - (i % 2) * 4.2);
-      this.volcanoIslandGroup.add(mono);
-      this.floatingProps.push({
-        mesh: mono,
-        baseY,
-        amp: 0.45,
-        speed: 1.4 + (i % 3) * 0.3,
-        rotSpeed: 0.55 * (i % 2 === 0 ? 1 : -1),
-        phase: i * 0.95,
-      });
-    }
-    this.pulseMaterials.push({ mat: magmaMat, baseIntensity: 1.45, speed: 3.6, phase: 0.4 });
-
-    // ========================================================================
-    // ISLA 3: CUMBRES DE LA TORMENTA AURORA (Islas flotantes, anillos rúnicos, relámpagos)
-    // ========================================================================
-    this.stormIslandGroup = new THREE.Group();
-    this.stormIslandGroup.visible = false;
-    this.worldGroup.add(this.stormIslandGroup);
-
-    const skyRockMat = new THREE.MeshStandardMaterial({ color: 0x3b2d63, roughness: 0.82, flatShading: true });
-    const skyCapMat = new THREE.MeshStandardMaterial({ color: 0xa5b4fc, roughness: 0.48, flatShading: true });
-    const runeMat = new THREE.MeshStandardMaterial({
-      color: 0x5eead4,
-      emissive: 0x14b8a6,
-      emissiveIntensity: 1.35,
-      roughness: 0.2,
-    });
-    const wispMat = new THREE.MeshBasicMaterial({
-      color: 0xc084fc,
-      transparent: true,
-      opacity: 0.8,
-    });
-    this.skyLightningMat = new THREE.MeshBasicMaterial({
-      color: 0xe0f2fe,
-      transparent: true,
-      opacity: 0.0,
-      depthWrite: false,
-      fog: false,
-    });
-    this.disposableMaterials.push(skyRockMat, skyCapMat, runeMat, wispMat, this.skyLightningMat);
-
-    const islBaseGeo = new THREE.ConeGeometry(2.6, 3.8, 6);
-    islBaseGeo.rotateX(Math.PI);
-    const islTopGeo = new THREE.CylinderGeometry(2.65, 2.55, 0.55, 6);
-    const islSpireGeo = new THREE.OctahedronGeometry(0.65, 0);
-    const runeRingGeo = new THREE.TorusGeometry(2.1, 0.1, 8, 28);
-    const wispGeo = new THREE.SphereGeometry(0.28, 10, 8);
-    const lightningFlashGeo = new THREE.PlaneGeometry(110, 48);
-    this.disposableGeometries.push(islBaseGeo, islTopGeo, islSpireGeo, runeRingGeo, wispGeo, lightningFlashGeo);
-
-    const flashPlane = new THREE.Mesh(lightningFlashGeo, this.skyLightningMat);
-    flashPlane.position.set(0, 14, -46);
-    this.stormIslandGroup.add(flashPlane);
-
-    const skyIslands = [
-      { x: -19, y: 7.5, z: -18, s: 1.25 },
-      { x: -10, y: 11.2, z: -26, s: 1.45 },
-      { x: 0, y: 8.8, z: -24, s: 1.35 },
-      { x: 11, y: 11.6, z: -27, s: 1.5 },
-      { x: 20, y: 7.2, z: -17, s: 1.2 },
-      { x: -27, y: 4.5, z: -14, s: 1.05 },
-      { x: 27, y: 4.8, z: -14, s: 1.05 },
-      { x: -5, y: 4.4, z: -15, s: 0.95 },
-    ];
-    for (let i = 0; i < skyIslands.length; i++) {
-      const cfg = skyIslands[i];
-      const ig = new THREE.Group();
-      const base = new THREE.Mesh(islBaseGeo, skyRockMat);
-      base.position.y = -1.9;
-      const top = new THREE.Mesh(islTopGeo, skyCapMat);
-      top.position.y = 0.25;
-      const spire = new THREE.Mesh(islSpireGeo, runeMat);
-      spire.scale.set(0.8, 1.8, 0.8);
-      spire.position.y = 1.65;
-      ig.add(base, top, spire);
-      ig.position.set(cfg.x, cfg.y, cfg.z);
-      ig.scale.setScalar(cfg.s);
-      this.stormIslandGroup.add(ig);
-      this.floatingProps.push({
-        mesh: ig,
-        baseY: cfg.y,
-        amp: 0.55,
-        speed: 1.15 + (i % 3) * 0.22,
-        rotSpeed: 0.14 * (i % 2 === 0 ? 1 : -1),
-        phase: i * 0.85,
-      });
-    }
-
     for (let i = 0; i < 3; i++) {
       const rg = new THREE.Group();
-      const r1 = new THREE.Mesh(runeRingGeo, runeMat);
-      const r2 = new THREE.Mesh(runeRingGeo, skyCapMat);
+      const r1 = new THREE.Mesh(runeRingGeo, runeRingMat);
+      const r2 = new THREE.Mesh(runeRingGeo, iceCapMat);
       r2.scale.setScalar(0.72);
       r2.rotation.x = Math.PI / 3;
       rg.add(r1, r2);
-      const baseY = 6.5 + (i % 2) * 3.8;
-      rg.position.set(-14 + i * 14, baseY, -21);
-      this.stormIslandGroup.add(rg);
+      const baseY = 8.2 + (i % 2) * 3.4;
+      rg.position.set(-14 + i * 14, baseY, -22);
+      this.iceIslandGroup.add(rg);
       this.floatingProps.push({
         mesh: rg,
         baseY,
@@ -3243,22 +4390,7 @@ export class SnowBrosEngine {
         phase: i * 1.6,
       });
     }
-
-    for (let i = 0; i < 10; i++) {
-      const wisp = new THREE.Mesh(wispGeo, wispMat);
-      const baseY = 2.6 + (i % 5) * 2.1;
-      wisp.position.set(-18 + i * 4.0, baseY, -8.5 - (i % 3) * 3.2);
-      this.stormIslandGroup.add(wisp);
-      this.floatingProps.push({
-        mesh: wisp,
-        baseY,
-        amp: 0.75,
-        speed: 2.3 + (i % 3) * 0.4,
-        rotSpeed: 1.8,
-        phase: i * 0.75,
-      });
-    }
-    this.pulseMaterials.push({ mat: runeMat, baseIntensity: 1.3, speed: 2.8, phase: 0.2 });
+    this.pulseMaterials.push({ mat: runeRingMat, baseIntensity: 1.35, speed: 2.8, phase: 0.2 });
   }
 
   private initAmbientSnowfall(): void {
@@ -3285,143 +4417,554 @@ export class SnowBrosEngine {
 
   private buildEnemyProceduralModel(type: EnemyKind): THREE.Group {
     const root = new THREE.Group();
-    const palette: Record<EnemyKind, { body: number; accent: number; eyeEmit: number }> = {
-      red: { body: 0xe11d48, accent: 0xfbbf24, eyeEmit: 0xe0f2fe },
-      blue: { body: 0x0284c7, accent: 0x38bdf8, eyeEmit: 0xe0f2fe },
-      flame: { body: 0xc2410c, accent: 0xfacc15, eyeEmit: 0xfdba74 },
-      pyroDrop: { body: 0x7c3aed, accent: 0xf97316, eyeEmit: 0xfef08a },
-      armored: { body: 0x334155, accent: 0xf43f5e, eyeEmit: 0xfca5a5 },
-      ninja: { body: 0x111827, accent: 0xdc2626, eyeEmit: 0xfef08a },
-      monkey: { body: 0x1d4ed8, accent: 0x67e8f9, eyeEmit: 0xe0f2fe },
+    const palette: Record<
+      EnemyKind,
+      { body: number; secondary: number; accent: number; eyeEmit: number; rough: number; metal: number }
+    > = {
+      red: { body: 0xe11d48, secondary: 0x9f1239, accent: 0xfbbf24, eyeEmit: 0xfef08a, rough: 0.42, metal: 0.18 },
+      blue: { body: 0x0284c7, secondary: 0x0c4a6e, accent: 0x67e8f9, eyeEmit: 0xe0f2fe, rough: 0.34, metal: 0.28 },
+      flame: { body: 0xc2410c, secondary: 0x450a0a, accent: 0xfacc15, eyeEmit: 0xfdba74, rough: 0.38, metal: 0.24 },
+      pyroDrop: { body: 0x6d28d9, secondary: 0x3b0764, accent: 0xf97316, eyeEmit: 0xfef08a, rough: 0.4, metal: 0.2 },
+      armored: { body: 0x475569, secondary: 0x1e293b, accent: 0xf43f5e, eyeEmit: 0xfca5a5, rough: 0.2, metal: 0.85 },
+      ninja: { body: 0x0f172a, secondary: 0x1e293b, accent: 0xdc2626, eyeEmit: 0xfef08a, rough: 0.68, metal: 0.12 },
+      monkey: { body: 0x1d4ed8, secondary: 0xbae6fd, accent: 0x38bdf8, eyeEmit: 0xe0f2fe, rough: 0.56, metal: 0.1 },
+      yellowMonkey: { body: 0xf59e0b, secondary: 0xfef3c7, accent: 0xef4444, eyeEmit: 0xfef08a, rough: 0.54, metal: 0.1 },
+      blueBird: { body: 0x2563eb, secondary: 0xf8fafc, accent: 0xf59e0b, eyeEmit: 0xbae6fd, rough: 0.44, metal: 0.12 },
+      quadFire: { body: 0x7f1d1d, secondary: 0x1c1917, accent: 0xf97316, eyeEmit: 0xfef08a, rough: 0.24, metal: 0.72 },
     };
     const pal = palette[type];
 
     const bodyMat = new THREE.MeshStandardMaterial({
       color: pal.body,
-      roughness: type === 'armored' ? 0.25 : type === 'ninja' ? 0.65 : 0.48,
-      metalness: type === 'armored' ? 0.65 : type === 'ninja' ? 0.12 : 0.15,
+      roughness: pal.rough,
+      metalness: pal.metal,
     });
-    const accentMat = new THREE.MeshStandardMaterial({ color: pal.accent, roughness: 0.28, metalness: 0.4 });
-    const darkMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.35, metalness: 0.3 });
+    const secondaryMat = new THREE.MeshStandardMaterial({
+      color: pal.secondary,
+      roughness: Math.min(0.88, pal.rough + 0.12),
+      metalness: pal.metal * 0.65,
+    });
+    const accentMat = new THREE.MeshPhysicalMaterial({
+      color: pal.accent,
+      emissive: pal.accent,
+      emissiveIntensity: type === 'flame' || type === 'quadFire' ? 0.55 : 0.22,
+      roughness: 0.22,
+      metalness: 0.48,
+      clearcoat: 0.6,
+    });
+    const darkMat = new THREE.MeshStandardMaterial({ color: 0x090d16, roughness: 0.35, metalness: 0.35 });
     const eyeWhiteMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
       emissive: pal.eyeEmit,
-      emissiveIntensity: 0.55,
-      roughness: 0.2,
+      emissiveIntensity: 0.72,
+      roughness: 0.15,
     });
-    this.disposableMaterials.push(bodyMat, accentMat, darkMat, eyeWhiteMat);
+    this.disposableMaterials.push(bodyMat, secondaryMat, accentMat, darkMat, eyeWhiteMat);
 
-    const footGeo = new THREE.BoxGeometry(0.26, 0.18, 0.34);
-    const footL = new THREE.Mesh(footGeo, darkMat);
-    footL.name = 'LegL';
-    footL.position.set(-0.2, 0.09, 0.04);
-    const footR = new THREE.Mesh(footGeo, darkMat);
-    footR.name = 'LegR';
-    footR.position.set(0.2, 0.09, 0.04);
+    // ========================================================================
+    // ARQUETIPO ESPECIAL: PÁJARO AZUL VOLADOR (ISLA 3)
+    // ========================================================================
+    if (type === 'blueBird') {
+      const featherMat = new THREE.MeshPhysicalMaterial({
+        color: 0x38bdf8,
+        emissive: 0x0284c7,
+        emissiveIntensity: 0.24,
+        roughness: 0.32,
+        clearcoat: 0.4,
+      });
+      this.disposableMaterials.push(featherMat);
 
-    const bodyGeo = new THREE.SphereGeometry(0.46, 14, 12);
-    const body = new THREE.Mesh(bodyGeo, bodyMat);
-    body.scale.set(type === 'armored' ? 1.12 : type === 'ninja' ? 0.94 : 1.0, 1.08, 0.92);
-    body.position.y = 0.62;
+      const torsoGeo = new THREE.SphereGeometry(0.42, 16, 14);
+      const torso = new THREE.Mesh(torsoGeo, bodyMat);
+      torso.scale.set(0.95, 0.92, 1.32);
+      torso.position.set(0, 0.74, -0.04);
 
-    const beltGeo = new THREE.CylinderGeometry(0.46, 0.46, 0.13, 14);
-    const belt = new THREE.Mesh(beltGeo, accentMat);
-    belt.position.y = 0.45;
+      const chestGeo = new THREE.SphereGeometry(0.35, 14, 12);
+      const chest = new THREE.Mesh(chestGeo, secondaryMat);
+      chest.scale.set(0.88, 0.78, 1.05);
+      chest.position.set(0, 0.64, 0.16);
 
-    const eyeGeo = new THREE.SphereGeometry(0.1, 8, 8);
-    const eyeL = new THREE.Mesh(eyeGeo, eyeWhiteMat);
-    eyeL.position.set(-0.16, 0.72, 0.38);
-    const eyeR = new THREE.Mesh(eyeGeo, eyeWhiteMat);
-    eyeR.position.set(0.16, 0.72, 0.38);
+      const headGeo = new THREE.SphereGeometry(0.3, 14, 12);
+      const head = new THREE.Mesh(headGeo, bodyMat);
+      head.position.set(0, 1.04, 0.32);
 
-    const pupilGeo = new THREE.SphereGeometry(0.045, 6, 6);
-    const pupilL = new THREE.Mesh(pupilGeo, darkMat);
-    pupilL.position.set(-0.16, 0.72, 0.46);
-    const pupilR = new THREE.Mesh(pupilGeo, darkMat);
-    pupilR.position.set(0.16, 0.72, 0.46);
+      const crestGeo = new THREE.ConeGeometry(0.085, 0.32, 6);
+      const crestA = new THREE.Mesh(crestGeo, featherMat);
+      crestA.position.set(0, 1.36, 0.22);
+      crestA.rotation.x = -0.58;
+      const crestB = new THREE.Mesh(crestGeo, featherMat);
+      crestB.scale.setScalar(0.78);
+      crestB.position.set(0, 1.28, 0.1);
+      crestB.rotation.x = -0.82;
 
-    const hornGeo = new THREE.ConeGeometry(0.12, 0.36, 8);
-    const hornL = new THREE.Mesh(hornGeo, accentMat);
-    hornL.position.set(-0.24, 1.15, 0);
-    hornL.rotation.z = 0.38;
-    const hornR = new THREE.Mesh(hornGeo, accentMat);
-    hornR.position.set(0.24, 1.15, 0);
-    hornR.rotation.z = -0.38;
+      const beakGeo = new THREE.ConeGeometry(0.11, 0.36, 8);
+      const beak = new THREE.Mesh(beakGeo, accentMat);
+      beak.position.set(0, 1.0, 0.68);
+      beak.rotation.x = Math.PI * 0.52;
 
-    const armGeo = new THREE.CapsuleGeometry(0.09, 0.24, 6, 8);
-    const armL = new THREE.Mesh(armGeo, bodyMat);
-    armL.name = 'ArmL';
-    armL.position.set(-0.48, 0.64, 0.05);
-    armL.rotation.z = 0.45;
-    const armR = new THREE.Mesh(armGeo, bodyMat);
-    armR.name = 'ArmR';
-    armR.position.set(0.48, 0.64, 0.05);
-    armR.rotation.z = -0.45;
+      const eyeGeo = new THREE.SphereGeometry(0.085, 10, 8);
+      const pupilGeo = new THREE.SphereGeometry(0.042, 8, 6);
+      const browGeo = new THREE.BoxGeometry(0.14, 0.045, 0.08);
+      for (const side of [-1, 1]) {
+        const eye = new THREE.Mesh(eyeGeo, eyeWhiteMat);
+        eye.position.set(side * 0.15, 1.09, 0.52);
+        const pupil = new THREE.Mesh(pupilGeo, darkMat);
+        pupil.position.set(side * 0.16, 1.09, 0.59);
+        const brow = new THREE.Mesh(browGeo, featherMat);
+        brow.position.set(side * 0.16, 1.18, 0.53);
+        brow.rotation.z = side * -0.28;
+        root.add(eye, pupil, brow);
+      }
 
-    if (type === 'ninja' || type === 'monkey') {
-      hornL.visible = false;
-      hornR.visible = false;
+      // Alas articuladas grandes (WingL / WingR) con doble capa de plumas
+      const wingMainGeo = new THREE.BoxGeometry(0.74, 0.09, 0.38);
+      const wingTipGeo = new THREE.BoxGeometry(0.42, 0.07, 0.28);
+      const wingL = new THREE.Group();
+      wingL.name = 'WingL';
+      wingL.position.set(-0.34, 0.88, 0.02);
+      const wL1 = new THREE.Mesh(wingMainGeo, bodyMat);
+      wL1.position.set(-0.34, 0, 0);
+      const wL2 = new THREE.Mesh(wingTipGeo, featherMat);
+      wL2.position.set(-0.68, -0.02, -0.05);
+      wL2.rotation.y = 0.22;
+      wingL.add(wL1, wL2);
+
+      const wingR = new THREE.Group();
+      wingR.name = 'WingR';
+      wingR.position.set(0.34, 0.88, 0.02);
+      const wR1 = new THREE.Mesh(wingMainGeo, bodyMat);
+      wR1.position.set(0.34, 0, 0);
+      const wR2 = new THREE.Mesh(wingTipGeo, featherMat);
+      wR2.position.set(0.68, -0.02, -0.05);
+      wR2.rotation.y = -0.22;
+      wingR.add(wR1, wR2);
+
+      // Abanico de cola
+      const tailGroup = new THREE.Group();
+      tailGroup.name = 'Tail';
+      tailGroup.position.set(0, 0.76, -0.56);
+      const tailFeatherGeo = new THREE.BoxGeometry(0.18, 0.06, 0.44);
+      for (let f = -1; f <= 1; f++) {
+        const tf = new THREE.Mesh(tailFeatherGeo, f === 0 ? bodyMat : featherMat);
+        tf.position.set(f * 0.14, 0, -0.16);
+        tf.rotation.y = f * -0.28;
+        tf.rotation.x = 0.22;
+        tailGroup.add(tf);
+      }
+
+      // Patas / garras recogidas
+      const legGeo = new THREE.CylinderGeometry(0.04, 0.035, 0.26, 6);
+      const talonGeo = new THREE.ConeGeometry(0.065, 0.14, 5);
+      const legL = new THREE.Group();
+      legL.name = 'LegL';
+      legL.position.set(-0.14, 0.28, 0.04);
+      const legLShaft = new THREE.Mesh(legGeo, accentMat);
+      const legLClaw = new THREE.Mesh(talonGeo, accentMat);
+      legLClaw.position.set(0, -0.14, 0.04);
+      legLClaw.rotation.x = Math.PI * 0.6;
+      legL.add(legLShaft, legLClaw);
+
+      const legR = new THREE.Group();
+      legR.name = 'LegR';
+      legR.position.set(0.14, 0.28, 0.04);
+      const legRShaft = new THREE.Mesh(legGeo, accentMat);
+      const legRClaw = new THREE.Mesh(talonGeo, accentMat);
+      legRClaw.position.set(0, -0.14, 0.04);
+      legRClaw.rotation.x = Math.PI * 0.6;
+      legR.add(legRShaft, legRClaw);
+
+      root.add(torso, chest, head, crestA, crestB, beak, wingL, wingR, tailGroup, legL, legR);
+      this.disposableGeometries.push(
+        torsoGeo,
+        chestGeo,
+        headGeo,
+        crestGeo,
+        beakGeo,
+        eyeGeo,
+        pupilGeo,
+        browGeo,
+        wingMainGeo,
+        wingTipGeo,
+        tailFeatherGeo,
+        legGeo,
+        talonGeo
+      );
+      root.traverse((c) => {
+        if ((c as THREE.Mesh).isMesh) {
+          c.castShadow = true;
+          c.receiveShadow = true;
+        }
+      });
+      return root;
     }
 
-    root.add(footL, footR, body, belt, eyeL, eyeR, pupilL, pupilR, hornL, hornR, armL, armR);
-    this.disposableGeometries.push(footGeo, bodyGeo, beltGeo, eyeGeo, pupilGeo, hornGeo, armGeo);
+    // ========================================================================
+    // BASE ARTICULADA AAA PARA ENEMIGOS TERRESTRES Y VOLADORES
+    // ========================================================================
+    const bootGeo = new THREE.BoxGeometry(0.24, 0.19, 0.36);
+    const toeGeo = new THREE.SphereGeometry(0.11, 8, 8);
+    const cuffGeo = new THREE.CylinderGeometry(0.14, 0.15, 0.09, 10);
+    const buildFoot = (name: string, xPos: number): THREE.Group => {
+      const fg = new THREE.Group();
+      fg.name = name;
+      fg.position.set(xPos, 0.1, 0.04);
+      const boot = new THREE.Mesh(bootGeo, darkMat);
+      const toe = new THREE.Mesh(toeGeo, secondaryMat);
+      toe.scale.set(1.05, 0.72, 1.18);
+      toe.position.set(0, -0.02, 0.16);
+      const cuff = new THREE.Mesh(cuffGeo, accentMat);
+      cuff.position.set(0, 0.12, -0.02);
+      fg.add(boot, toe, cuff);
+      return fg;
+    };
+    const footL = buildFoot('LegL', -0.21);
+    const footR = buildFoot('LegR', 0.21);
 
-    if (type === 'flame') {
-      const crestGeo = new THREE.ConeGeometry(0.16, 0.44, 6);
-      const crest = new THREE.Mesh(crestGeo, accentMat);
-      crest.position.set(0, 1.24, -0.05);
-      root.add(crest);
-      this.disposableGeometries.push(crestGeo);
-    } else if (type === 'pyroDrop') {
-      const wingGeo = new THREE.BoxGeometry(0.44, 0.22, 0.1);
-      const wingL = new THREE.Mesh(wingGeo, accentMat);
-      wingL.position.set(-0.56, 0.88, -0.18);
-      wingL.rotation.z = 0.45;
-      const wingR = new THREE.Mesh(wingGeo, accentMat);
-      wingR.position.set(0.56, 0.88, -0.18);
-      wingR.rotation.z = -0.45;
-      root.add(wingL, wingR);
-      this.disposableGeometries.push(wingGeo);
-    } else if (type === 'armored') {
-      const visorGeo = new THREE.BoxGeometry(0.56, 0.14, 0.22);
+    const torsoGeo = new THREE.SphereGeometry(0.46, 18, 14);
+    const body = new THREE.Mesh(torsoGeo, bodyMat);
+    body.scale.set(type === 'armored' ? 1.15 : type === 'ninja' ? 0.94 : 1.02, 1.08, 0.94);
+    body.position.y = 0.64;
+
+    const chestPlateGeo = new THREE.SphereGeometry(0.36, 14, 12);
+    const chestPlate = new THREE.Mesh(chestPlateGeo, secondaryMat);
+    chestPlate.scale.set(0.9, 0.84, 0.56);
+    chestPlate.position.set(0, 0.62, 0.24);
+
+    const beltGeo = new THREE.CylinderGeometry(0.47, 0.47, 0.13, 18);
+    const belt = new THREE.Mesh(beltGeo, darkMat);
+    belt.position.y = 0.44;
+    const buckleGeo = new THREE.BoxGeometry(0.18, 0.16, 0.12);
+    const buckle = new THREE.Mesh(buckleGeo, accentMat);
+    buckle.position.set(0, 0.44, 0.44);
+
+    // Brazos articulados con hombrera + puño/guantelete
+    const armUpperGeo = new THREE.CapsuleGeometry(0.095, 0.24, 6, 10);
+    const fistGeo = new THREE.SphereGeometry(0.13, 10, 8);
+    const shoulderGeo = new THREE.SphereGeometry(0.16, 10, 8);
+    const buildArm = (name: string, side: -1 | 1): THREE.Group => {
+      const ag = new THREE.Group();
+      ag.name = name;
+      ag.position.set(side * 0.49, 0.72, 0.04);
+      ag.rotation.z = side * -0.38;
+      const sh = new THREE.Mesh(shoulderGeo, type === 'armored' || type === 'quadFire' ? accentMat : secondaryMat);
+      sh.scale.set(1.05, 0.86, 1.05);
+      const limb = new THREE.Mesh(armUpperGeo, bodyMat);
+      limb.position.y = -0.16;
+      const fist = new THREE.Mesh(fistGeo, type === 'monkey' || type === 'yellowMonkey' ? secondaryMat : accentMat);
+      fist.position.set(0, -0.32, 0.04);
+      ag.add(sh, limb, fist);
+      return ag;
+    };
+    const armL = buildArm('ArmL', -1);
+    const armR = buildArm('ArmR', 1);
+
+    // Ojos expresivos + cejas marcadas
+    const eyeGeo = new THREE.SphereGeometry(0.105, 10, 8);
+    const pupilGeo = new THREE.SphereGeometry(0.048, 8, 6);
+    const browGeo = new THREE.BoxGeometry(0.16, 0.055, 0.09);
+    for (const side of [-1, 1]) {
+      const eye = new THREE.Mesh(eyeGeo, eyeWhiteMat);
+      eye.position.set(side * 0.16, 0.78, 0.4);
+      const pupil = new THREE.Mesh(pupilGeo, darkMat);
+      pupil.position.set(side * 0.16, 0.78, 0.48);
+      const brow = new THREE.Mesh(browGeo, darkMat);
+      brow.position.set(side * 0.16, 0.89, 0.41);
+      brow.rotation.z = side * -0.26;
+      root.add(eye, pupil, brow);
+    }
+
+    root.add(footL, footR, body, chestPlate, belt, buckle, armL, armR);
+    this.disposableGeometries.push(
+      bootGeo,
+      toeGeo,
+      cuffGeo,
+      torsoGeo,
+      chestPlateGeo,
+      beltGeo,
+      buckleGeo,
+      armUpperGeo,
+      fistGeo,
+      shoulderGeo,
+      eyeGeo,
+      pupilGeo,
+      browGeo
+    );
+
+    // ========================================================================
+    // DETALLES ÚNICOS POR ARQUETIPO DE ENEMIGO
+    // ========================================================================
+    if (type === 'red') {
+      const hornGeo = new THREE.ConeGeometry(0.11, 0.38, 8);
+      const fangGeo = new THREE.ConeGeometry(0.04, 0.12, 5);
+      const ridgeGeo = new THREE.ConeGeometry(0.08, 0.24, 6);
+      const tailGeo = new THREE.TorusGeometry(0.24, 0.045, 6, 14, Math.PI * 1.25);
+
+      for (const side of [-1, 1]) {
+        const horn = new THREE.Mesh(hornGeo, accentMat);
+        horn.position.set(side * 0.26, 1.15, 0.02);
+        horn.rotation.z = side * -0.42;
+        horn.rotation.x = 0.16;
+        const fang = new THREE.Mesh(fangGeo, eyeWhiteMat);
+        fang.position.set(side * 0.1, 0.59, 0.43);
+        root.add(horn, fang);
+      }
+      for (let r = 0; r < 3; r++) {
+        const spike = new THREE.Mesh(ridgeGeo, accentMat);
+        spike.position.set(0, 1.05 - r * 0.18, -0.38 - r * 0.04);
+        spike.rotation.x = -0.95;
+        root.add(spike);
+      }
+      const tail = new THREE.Mesh(tailGeo, bodyMat);
+      tail.name = 'Tail';
+      tail.position.set(0, 0.46, -0.45);
+      tail.rotation.y = Math.PI / 2;
+      root.add(tail);
+      this.disposableGeometries.push(hornGeo, fangGeo, ridgeGeo, tailGeo);
+    } else if (type === 'blue') {
+      const visorGeo = new THREE.BoxGeometry(0.56, 0.18, 0.14);
+      const finGeo = new THREE.ConeGeometry(0.11, 0.48, 6);
+      const coreGeo = new THREE.OctahedronGeometry(0.16, 0);
+      const tailBoltGeo = new THREE.BoxGeometry(0.09, 0.38, 0.08);
+
       const visor = new THREE.Mesh(visorGeo, accentMat);
-      visor.position.set(0, 0.86, 0.32);
-      root.add(visor);
-      this.disposableGeometries.push(visorGeo);
+      visor.position.set(0, 0.78, 0.4);
+      const core = new THREE.Mesh(coreGeo, accentMat);
+      core.name = 'Core';
+      core.position.set(0, 0.58, 0.44);
+      for (const side of [-1, 1]) {
+        const fin = new THREE.Mesh(finGeo, accentMat);
+        fin.position.set(side * 0.28, 1.12, -0.14);
+        fin.rotation.z = side * -0.58;
+        fin.rotation.x = -0.62;
+        root.add(fin);
+      }
+      const tail = new THREE.Mesh(tailBoltGeo, accentMat);
+      tail.name = 'Tail';
+      tail.position.set(0, 0.52, -0.48);
+      tail.rotation.x = 0.85;
+      root.add(visor, core, tail);
+      this.disposableGeometries.push(visorGeo, finGeo, coreGeo, tailBoltGeo);
+    } else if (type === 'flame') {
+      const flameCoreMat = new THREE.MeshBasicMaterial({ color: 0xfef08a });
+      this.disposableMaterials.push(flameCoreMat);
+      const crestGeo = new THREE.ConeGeometry(0.18, 0.48, 6);
+      const sideFlameGeo = new THREE.ConeGeometry(0.11, 0.34, 5);
+      const collarGeo = new THREE.TorusGeometry(0.42, 0.075, 8, 18);
+      const coreGeo = new THREE.OctahedronGeometry(0.18, 0);
+
+      const flameGroup = new THREE.Group();
+      flameGroup.name = 'FlameCrest';
+      flameGroup.position.set(0, 1.18, -0.02);
+      const cMain = new THREE.Mesh(crestGeo, accentMat);
+      const cInner = new THREE.Mesh(sideFlameGeo, flameCoreMat);
+      cInner.position.set(0, -0.02, 0.06);
+      const cL = new THREE.Mesh(sideFlameGeo, accentMat);
+      cL.position.set(-0.16, -0.08, -0.05);
+      cL.rotation.z = 0.45;
+      const cR = new THREE.Mesh(sideFlameGeo, accentMat);
+      cR.position.set(0.16, -0.08, -0.05);
+      cR.rotation.z = -0.45;
+      flameGroup.add(cMain, cInner, cL, cR);
+
+      const collar = new THREE.Mesh(collarGeo, accentMat);
+      collar.rotation.x = Math.PI / 2;
+      collar.position.y = 0.94;
+      const chestCore = new THREE.Mesh(coreGeo, flameCoreMat);
+      chestCore.name = 'Core';
+      chestCore.position.set(0, 0.62, 0.42);
+      root.add(flameGroup, collar, chestCore);
+      this.disposableGeometries.push(crestGeo, sideFlameGeo, collarGeo, coreGeo);
+    } else if (type === 'pyroDrop') {
+      const wingMembraneGeo = new THREE.BoxGeometry(0.56, 0.26, 0.05);
+      const wingSpurGeo = new THREE.ConeGeometry(0.065, 0.24, 5);
+      const hornGeo = new THREE.ConeGeometry(0.09, 0.34, 6);
+
+      const wingL = new THREE.Group();
+      wingL.name = 'WingL';
+      wingL.position.set(-0.4, 0.88, -0.18);
+      const mL = new THREE.Mesh(wingMembraneGeo, accentMat);
+      mL.position.set(-0.28, 0.04, 0);
+      mL.rotation.z = 0.25;
+      const sL = new THREE.Mesh(wingSpurGeo, darkMat);
+      sL.position.set(-0.56, 0.2, 0);
+      sL.rotation.z = -0.5;
+      wingL.add(mL, sL);
+
+      const wingR = new THREE.Group();
+      wingR.name = 'WingR';
+      wingR.position.set(0.4, 0.88, -0.18);
+      const mR = new THREE.Mesh(wingMembraneGeo, accentMat);
+      mR.position.set(0.28, 0.04, 0);
+      mR.rotation.z = -0.25;
+      const sR = new THREE.Mesh(wingSpurGeo, darkMat);
+      sR.position.set(0.56, 0.2, 0);
+      sR.rotation.z = 0.5;
+      wingR.add(mR, sR);
+
+      for (const side of [-1, 1]) {
+        const horn = new THREE.Mesh(hornGeo, accentMat);
+        horn.position.set(side * 0.22, 1.18, 0.02);
+        horn.rotation.z = side * -0.36;
+        root.add(horn);
+      }
+      root.add(wingL, wingR);
+      this.disposableGeometries.push(wingMembraneGeo, wingSpurGeo, hornGeo);
+    } else if (type === 'armored') {
+      const helmGeo = new THREE.CylinderGeometry(0.42, 0.48, 0.42, 14);
+      const visorGeo = new THREE.BoxGeometry(0.58, 0.16, 0.24);
+      const plumeGeo = new THREE.BoxGeometry(0.14, 0.34, 0.56);
+      const shieldGeo = new THREE.CylinderGeometry(0.28, 0.28, 0.08, 8);
+
+      const helm = new THREE.Mesh(helmGeo, bodyMat);
+      helm.position.set(0, 0.96, 0);
+      const visor = new THREE.Mesh(visorGeo, accentMat);
+      visor.position.set(0, 0.88, 0.34);
+      const plume = new THREE.Mesh(plumeGeo, accentMat);
+      plume.position.set(0, 1.24, -0.05);
+      const shield = new THREE.Mesh(shieldGeo, secondaryMat);
+      shield.rotation.x = Math.PI / 2;
+      shield.position.set(-0.56, 0.62, 0.22);
+      shield.rotation.z = 0.35;
+      root.add(helm, visor, plume, shield);
+      this.disposableGeometries.push(helmGeo, visorGeo, plumeGeo, shieldGeo);
     } else if (type === 'ninja') {
-      // Cinta roja ninja con puntas traseras + katana cruzada
-      const bandGeo = new THREE.TorusGeometry(0.41, 0.075, 8, 18);
+      const bandGeo = new THREE.TorusGeometry(0.42, 0.075, 8, 18);
+      const plateGeo = new THREE.BoxGeometry(0.26, 0.13, 0.06);
+      const scarfTailGeo = new THREE.BoxGeometry(0.12, 0.42, 0.06);
+      const bladeGeo = new THREE.BoxGeometry(0.075, 1.02, 0.045);
+      const hiltGeo = new THREE.CylinderGeometry(0.045, 0.045, 0.22, 8);
+
       const band = new THREE.Mesh(bandGeo, accentMat);
       band.rotation.x = Math.PI / 2;
-      band.position.y = 0.92;
-      const tailGeo = new THREE.BoxGeometry(0.12, 0.34, 0.06);
-      const tailL = new THREE.Mesh(tailGeo, accentMat);
-      tailL.position.set(-0.14, 0.88, -0.46);
-      tailL.rotation.x = 0.65;
-      tailL.rotation.z = 0.28;
-      const tailR = new THREE.Mesh(tailGeo, accentMat);
-      tailR.position.set(0.14, 0.88, -0.46);
-      tailR.rotation.x = 0.65;
-      tailR.rotation.z = -0.28;
-      const bladeGeo = new THREE.BoxGeometry(0.08, 0.96, 0.05);
-      const blade = new THREE.Mesh(bladeGeo, eyeWhiteMat);
-      blade.position.set(0.08, 0.86, -0.42);
-      blade.rotation.z = -0.58;
-      root.add(band, tailL, tailR, blade);
-      this.disposableGeometries.push(bandGeo, tailGeo, bladeGeo);
-    } else if (type === 'monkey') {
-      // Mono azul: orejas redondas laterales, hocico celeste y cola enroscada
-      const earGeo = new THREE.SphereGeometry(0.17, 10, 8);
-      const earL = new THREE.Mesh(earGeo, accentMat);
-      earL.position.set(-0.46, 0.84, 0.04);
-      const earR = new THREE.Mesh(earGeo, accentMat);
-      earR.position.set(0.46, 0.84, 0.04);
-      const tailGeo = new THREE.TorusGeometry(0.24, 0.055, 8, 14, Math.PI * 1.45);
+      band.position.y = 0.94;
+      const foreheadPlate = new THREE.Mesh(plateGeo, eyeWhiteMat);
+      foreheadPlate.position.set(0, 0.94, 0.44);
+
+      const scarfGroup = new THREE.Group();
+      scarfGroup.name = 'ScarfTail';
+      scarfGroup.position.set(0, 0.92, -0.42);
+      const tL = new THREE.Mesh(scarfTailGeo, accentMat);
+      tL.position.set(-0.14, -0.1, -0.1);
+      tL.rotation.set(0.68, 0, 0.3);
+      const tR = new THREE.Mesh(scarfTailGeo, accentMat);
+      tR.position.set(0.14, -0.1, -0.1);
+      tR.rotation.set(0.68, 0, -0.3);
+      scarfGroup.add(tL, tR);
+
+      for (const s of [-1, 1]) {
+        const blade = new THREE.Mesh(bladeGeo, eyeWhiteMat);
+        blade.position.set(s * 0.08, 0.88, -0.44);
+        blade.rotation.z = s * -0.58;
+        const hilt = new THREE.Mesh(hiltGeo, accentMat);
+        hilt.position.set(s * -0.22, 1.32, -0.44);
+        hilt.rotation.z = s * -0.58;
+        root.add(blade, hilt);
+      }
+      root.add(band, foreheadPlate, scarfGroup);
+      this.disposableGeometries.push(bandGeo, plateGeo, scarfTailGeo, bladeGeo, hiltGeo);
+    } else if (type === 'monkey' || type === 'yellowMonkey') {
+      // Mono AAA (Azul tornado en todo el juego / Chango Amarillo escupe-fuego en Isla 2)
+      const isYellow = type === 'yellowMonkey';
+      const earGeo = new THREE.SphereGeometry(0.18, 12, 10);
+      const innerEarGeo = new THREE.SphereGeometry(0.11, 10, 8);
+      const snoutGeo = new THREE.SphereGeometry(0.24, 12, 10);
+      const maneGeo = new THREE.ConeGeometry(0.12, 0.34, 6);
+      const tailGeo = new THREE.TorusGeometry(0.28, 0.055, 8, 16, Math.PI * 1.55);
+      const ringGeo = new THREE.TorusGeometry(0.14, 0.032, 6, 14);
+
+      for (const side of [-1, 1]) {
+        const ear = new THREE.Mesh(earGeo, bodyMat);
+        ear.position.set(side * 0.46, 0.86, 0.02);
+        const inner = new THREE.Mesh(innerEarGeo, secondaryMat);
+        inner.position.set(side * 0.47, 0.86, 0.1);
+        root.add(ear, inner);
+      }
+
+      const snout = new THREE.Mesh(snoutGeo, secondaryMat);
+      snout.scale.set(1.18, 0.84, 0.92);
+      snout.position.set(0, 0.66, 0.42);
+
+      // Penacho en la cabeza
+      const maneCenter = new THREE.Mesh(maneGeo, accentMat);
+      maneCenter.position.set(0, 1.24, 0.04);
+      const maneBack = new THREE.Mesh(maneGeo, bodyMat);
+      maneBack.scale.setScalar(0.85);
+      maneBack.position.set(0, 1.18, -0.14);
+      maneBack.rotation.x = -0.45;
+
+      // Cola ágil enroscada
       const tail = new THREE.Mesh(tailGeo, bodyMat);
+      tail.name = 'Tail';
       tail.position.set(0, 0.56, -0.52);
       tail.rotation.y = Math.PI / 2;
-      root.add(earL, earR, tail);
-      this.disposableGeometries.push(earGeo, tailGeo);
+
+      // Aro elemental en la espalda (tornado celeste / corona de fuego en chango amarillo)
+      const windRing = new THREE.Mesh(ringGeo, accentMat);
+      windRing.name = 'WindRing';
+      windRing.scale.setScalar(isYellow ? 1.55 : 1.75);
+      windRing.position.set(0, 0.72, -0.34);
+
+      if (isYellow) {
+        const mouthGlowGeo = new THREE.SphereGeometry(0.085, 8, 8);
+        const mouthGlow = new THREE.Mesh(mouthGlowGeo, eyeWhiteMat);
+        mouthGlow.position.set(0, 0.62, 0.62);
+        root.add(mouthGlow);
+        this.disposableGeometries.push(mouthGlowGeo);
+      }
+
+      root.add(snout, maneCenter, maneBack, tail, windRing);
+      this.disposableGeometries.push(earGeo, innerEarGeo, snoutGeo, maneGeo, tailGeo, ringGeo);
+    } else if (type === 'quadFire') {
+      // Enemigo secundario de 2 vidas: Demonio Piroclástico AAA con cañones de 4 ejes
+      root.scale.setScalar(1.22);
+      const fireCoreMat = new THREE.MeshPhysicalMaterial({
+        color: 0xfef08a,
+        emissive: 0xf97316,
+        emissiveIntensity: 1.45,
+        roughness: 0.14,
+        clearcoat: 1.0,
+      });
+      this.disposableMaterials.push(fireCoreMat);
+
+      const crownHornGeo = new THREE.ConeGeometry(0.14, 0.48, 6);
+      const crestGeo = new THREE.OctahedronGeometry(0.24, 0);
+      const pauldronGeo = new THREE.ConeGeometry(0.24, 0.46, 5);
+      const emitterRingGeo = new THREE.TorusGeometry(0.6, 0.06, 8, 22);
+      const orbGeo = new THREE.OctahedronGeometry(0.15, 0);
+      const nozzleGeo = new THREE.CylinderGeometry(0.08, 0.11, 0.24, 8);
+
+      for (const side of [-1, 1]) {
+        const horn = new THREE.Mesh(crownHornGeo, fireCoreMat);
+        horn.position.set(side * 0.28, 1.24, 0.02);
+        horn.rotation.z = side * -0.45;
+        const pauldron = new THREE.Mesh(pauldronGeo, accentMat);
+        pauldron.position.set(side * 0.56, 0.96, 0);
+        pauldron.rotation.z = side * -0.76;
+        root.add(horn, pauldron);
+      }
+
+      const chestCore = new THREE.Mesh(crestGeo, fireCoreMat);
+      chestCore.name = 'Core';
+      chestCore.position.set(0, 0.64, 0.45);
+
+      const emitterRingGroup = new THREE.Group();
+      emitterRingGroup.name = 'QuadRing';
+      emitterRingGroup.position.set(0, 0.72, -0.2);
+      const emitterRing = new THREE.Mesh(emitterRingGeo, accentMat);
+      emitterRingGroup.add(emitterRing);
+
+      for (let a = 0; a < 4; a++) {
+        const ang = (a / 4) * Math.PI * 2;
+        const orb = new THREE.Mesh(orbGeo, fireCoreMat);
+        orb.position.set(Math.cos(ang) * 0.6, Math.sin(ang) * 0.6, 0);
+        const nozzle = new THREE.Mesh(nozzleGeo, darkMat);
+        nozzle.position.set(Math.cos(ang) * 0.72, Math.sin(ang) * 0.72, 0);
+        nozzle.rotation.z = ang - Math.PI / 2;
+        emitterRingGroup.add(orb, nozzle);
+      }
+
+      root.add(chestCore, emitterRingGroup);
+      this.disposableGeometries.push(crownHornGeo, crestGeo, pauldronGeo, emitterRingGeo, orbGeo, nozzleGeo);
     }
 
     root.traverse((c) => {
@@ -3433,98 +4976,485 @@ export class SnowBrosEngine {
     return root;
   }
 
+  private buildParachuteRig(): THREE.Group {
+    const grp = new THREE.Group();
+    grp.name = 'ParachuteRig';
+
+    const canopy = new THREE.Mesh(this.parachuteCanopyGeo, this.parachuteCanopyMat);
+    canopy.position.y = 2.05;
+    canopy.castShadow = true;
+
+    const band = new THREE.Mesh(this.parachuteBandGeo, this.parachuteStripeMat);
+    band.rotation.x = Math.PI / 2;
+    band.position.y = 1.92;
+
+    const crown = new THREE.Mesh(this.hazardFireCoreGeo, this.parachuteStripeMat);
+    crown.scale.setScalar(0.85);
+    crown.position.y = 2.9;
+
+    grp.add(canopy, band, crown);
+
+    const offsets = [
+      [-0.64, 0.36],
+      [0.64, 0.36],
+      [-0.64, -0.36],
+      [0.64, -0.36],
+    ];
+    for (const [cx, cz] of offsets) {
+      const cord = new THREE.Mesh(this.parachuteCordGeo, this.parachuteCordMat);
+      cord.position.set(cx * 0.55, 1.38, cz * 0.55);
+      cord.rotation.z = Math.atan2(cx, 1.15);
+      cord.rotation.x = -Math.atan2(cz, 1.15);
+      grp.add(cord);
+    }
+    return grp;
+  }
+
+  private buildRealisticTornadoGroup(): THREE.Group {
+    const grp = new THREE.Group();
+    grp.name = 'RealisticTornado';
+
+    const outerFunnel = new THREE.Mesh(this.tornadoOuterGeo, this.tornadoOuterShaderMat);
+    outerFunnel.name = 'TornadoOuter';
+
+    const innerFunnel = new THREE.Mesh(this.tornadoInnerGeo, this.tornadoInnerShaderMat);
+    innerFunnel.name = 'TornadoInner';
+
+    const ribbon1 = new THREE.Mesh(this.tornadoRibbonGeo1, this.tornadoRibbonMat);
+    ribbon1.name = 'TornadoRibbon1';
+
+    const ribbon2 = new THREE.Mesh(this.tornadoRibbonGeo2, this.tornadoRibbonMat);
+    ribbon2.name = 'TornadoRibbon2';
+
+    const dustRing = new THREE.Mesh(this.tornadoDustRingGeo, this.tornadoDustRingMat);
+    dustRing.name = 'TornadoDustRing';
+    dustRing.position.y = 0.06;
+
+    grp.add(outerFunnel, innerFunnel, ribbon1, ribbon2, dustRing);
+    return grp;
+  }
+
+  private buildFlameBreathGroup(): THREE.Group {
+    const grp = new THREE.Group();
+    grp.name = 'FlameBreathRig';
+
+    const outerCone = new THREE.Mesh(this.flameBreathOuterGeo, this.flameBreathShaderMat);
+    outerCone.name = 'BreathOuter';
+
+    const innerCore = new THREE.Mesh(this.flameBreathInnerGeo, this.flameBreathInnerMat);
+    innerCore.name = 'BreathInner';
+
+    const muzzleRing = new THREE.Mesh(this.flameBreathMuzzleGeo, this.flameBreathMuzzleMat);
+    muzzleRing.name = 'BreathMuzzle';
+    muzzleRing.position.x = 0.14;
+
+    grp.add(outerCone, innerCore, muzzleRing);
+    grp.visible = false;
+    return grp;
+  }
+
+  private buildNinjaSlashRig(): THREE.Group {
+    const grp = new THREE.Group();
+    grp.name = 'NinjaSlashRig';
+
+    const slashAura = new THREE.Mesh(this.ninjaSlashGeo, this.ninjaSlashMat);
+    slashAura.name = 'NinjaSlashCone';
+    slashAura.position.set(0, 0.68, -0.34);
+    slashAura.rotation.y = Math.PI / 2;
+
+    const glint = new THREE.Mesh(this.ninjaGlintGeo, this.ninjaGlintMat);
+    glint.name = 'NinjaGlint';
+    glint.position.set(0, 0.88, 0.56);
+
+    grp.add(slashAura, glint);
+    grp.visible = false;
+    return grp;
+  }
+
+  private buildQuadRuneRig(): THREE.Group {
+    const grp = new THREE.Group();
+    grp.name = 'QuadRuneRig';
+    grp.position.set(0, 0.72, 0.08);
+
+    const dirs: Array<[number, number, number]> = [
+      [0.75, 0, Math.PI / 2],
+      [-0.75, 0, Math.PI / 2],
+      [0, 0.75, 0],
+      [0, -0.75, 0],
+    ];
+    for (const [bx, by, rotZ] of dirs) {
+      const beam = new THREE.Mesh(this.quadBeamGeo, this.quadBeamMat);
+      beam.position.set(bx, by, 0);
+      beam.rotation.z = rotZ;
+      grp.add(beam);
+    }
+
+    const core = new THREE.Mesh(this.ninjaGlintGeo, this.hazardFireCoreMat);
+    core.scale.setScalar(1.8);
+    grp.add(core);
+    grp.visible = false;
+    return grp;
+  }
+
+  private buildGhostModel(): { group: THREE.Group; light: THREE.PointLight } {
+    const root = new THREE.Group();
+
+    const shroudMat = new THREE.MeshPhysicalMaterial({
+      color: 0x8b5cf6,
+      emissive: 0x4c1d95,
+      emissiveIntensity: 0.95,
+      roughness: 0.22,
+      clearcoat: 0.8,
+      transparent: true,
+      opacity: 0.88,
+    });
+    const skullMat = new THREE.MeshStandardMaterial({
+      color: 0xf8fafc,
+      emissive: 0xc4b5fd,
+      emissiveIntensity: 0.45,
+      roughness: 0.25,
+    });
+    const eyeMat = new THREE.MeshBasicMaterial({ color: 0xfef08a });
+    const wispMat = new THREE.MeshBasicMaterial({
+      color: 0x22d3ee,
+      transparent: true,
+      opacity: 0.85,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.disposableMaterials.push(shroudMat, skullMat, eyeMat, wispMat);
+
+    const cloakGeo = new THREE.ConeGeometry(0.68, 1.55, 16, 1, true);
+    const hoodGeo = new THREE.SphereGeometry(0.52, 16, 14);
+    const faceGeo = new THREE.SphereGeometry(0.36, 14, 12);
+    const tailDropGeo = new THREE.ConeGeometry(0.16, 0.46, 8);
+    const eyeGeo = new THREE.OctahedronGeometry(0.1, 0);
+    const grinGeo = new THREE.BoxGeometry(0.28, 0.08, 0.08);
+    const clawGeo = new THREE.ConeGeometry(0.11, 0.52, 7);
+    const wispGeo = new THREE.OctahedronGeometry(0.14, 0);
+    const haloGeo = new THREE.TorusGeometry(0.84, 0.045, 6, 24);
+    this.disposableGeometries.push(cloakGeo, hoodGeo, faceGeo, tailDropGeo, eyeGeo, grinGeo, clawGeo, wispGeo, haloGeo);
+
+    const cloak = new THREE.Mesh(cloakGeo, shroudMat);
+    cloak.position.y = 0.78;
+    const hood = new THREE.Mesh(hoodGeo, shroudMat);
+    hood.position.set(0, 1.32, 0.02);
+    const face = new THREE.Mesh(faceGeo, skullMat);
+    face.position.set(0, 1.24, 0.22);
+
+    for (let s = 0; s < 6; s++) {
+      const ang = (s / 6) * Math.PI * 2;
+      const fin = new THREE.Mesh(tailDropGeo, shroudMat);
+      fin.position.set(Math.cos(ang) * 0.5, 0.14, Math.sin(ang) * 0.5);
+      fin.rotation.x = Math.PI;
+      root.add(fin);
+    }
+
+    for (const side of [-1, 1]) {
+      const eye = new THREE.Mesh(eyeGeo, eyeMat);
+      eye.position.set(side * 0.13, 1.29, 0.54);
+      const claw = new THREE.Mesh(clawGeo, skullMat);
+      claw.name = side < 0 ? 'ArmL' : 'ArmR';
+      claw.position.set(side * 0.54, 0.94, 0.24);
+      claw.rotation.x = Math.PI * 0.42;
+      claw.rotation.z = side * -0.22;
+      root.add(eye, claw);
+    }
+
+    const grin = new THREE.Mesh(grinGeo, eyeMat);
+    grin.position.set(0, 1.09, 0.52);
+
+    const halo = new THREE.Mesh(haloGeo, wispMat);
+    halo.name = 'GhostHalo';
+    halo.rotation.x = Math.PI / 2;
+    halo.position.y = 0.95;
+
+    for (let w = 0; w < 3; w++) {
+      const wisp = new THREE.Mesh(wispGeo, wispMat);
+      wisp.name = `GhostWisp${w}`;
+      const ang = (w / 3) * Math.PI * 2;
+      wisp.position.set(Math.cos(ang) * 0.95, 0.95, Math.sin(ang) * 0.95);
+      root.add(wisp);
+    }
+
+    const light = new THREE.PointLight(0xa855f7, 3.6, 8.5, 1.4);
+    light.position.set(0, 1.15, 0.4);
+    root.add(cloak, hood, face, grin, halo, light);
+    return { group: root, light };
+  }
+
   private buildBossProceduralModel(kind: BossKind): THREE.Group {
     const root = new THREE.Group();
     const isDemon = kind === 'demon';
     const isStorm = kind === 'storm';
 
     const hullMat = new THREE.MeshStandardMaterial({
-      color: isDemon ? 0x991b1b : isStorm ? 0x4c1d95 : 0x0c4a6e,
-      roughness: 0.42,
-      metalness: 0.28,
+      color: isDemon ? 0x7f1d1d : isStorm ? 0x3b0764 : 0x0c4a6e,
+      roughness: 0.34,
+      metalness: 0.42,
     });
     const armorMat = new THREE.MeshStandardMaterial({
-      color: isDemon ? 0xf59e0b : isStorm ? 0x34d399 : 0x7dd3fc,
-      roughness: 0.22,
-      metalness: 0.65,
+      color: isDemon ? 0xf59e0b : isStorm ? 0x2dd4bf : 0xbae6fd,
+      roughness: 0.2,
+      metalness: 0.78,
     });
-    const coreMat = new THREE.MeshStandardMaterial({
-      color: isDemon ? 0xfef08a : isStorm ? 0xfef08a : 0xe0f2fe,
+    const coreMat = new THREE.MeshPhysicalMaterial({
+      color: isDemon ? 0xfef08a : isStorm ? 0xf5f3ff : 0xe0f2fe,
       emissive: isDemon ? 0xf97316 : isStorm ? 0xa855f7 : 0x38bdf8,
-      emissiveIntensity: 0.95,
-      roughness: 0.15,
+      emissiveIntensity: 1.35,
+      roughness: 0.12,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.1,
     });
-    const darkMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.35, metalness: 0.35 });
+    const darkMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.35, metalness: 0.45 });
     this.disposableMaterials.push(hullMat, armorMat, coreMat, darkMat);
 
-    const footGeo = new THREE.BoxGeometry(0.55, 0.36, 0.72);
-    const footL = new THREE.Mesh(footGeo, darkMat);
-    footL.position.set(-0.52, 0.18, 0.08);
-    const footR = new THREE.Mesh(footGeo, darkMat);
-    footR.position.set(0.52, 0.18, 0.08);
+    // Botas blindadas con garras
+    const bootGeo = new THREE.BoxGeometry(0.62, 0.4, 0.86);
+    const greaveGeo = new THREE.CylinderGeometry(0.28, 0.34, 0.56, 8);
+    const clawGeo = new THREE.ConeGeometry(0.08, 0.26, 5);
+    for (const side of [-1, 1]) {
+      const footG = new THREE.Group();
+      const boot = new THREE.Mesh(bootGeo, darkMat);
+      boot.position.y = 0.2;
+      const greave = new THREE.Mesh(greaveGeo, armorMat);
+      greave.position.set(0, 0.55, -0.05);
+      footG.add(boot, greave);
+      for (const cx of [-0.16, 0, 0.16]) {
+        const claw = new THREE.Mesh(clawGeo, armorMat);
+        claw.rotation.x = Math.PI / 2;
+        claw.position.set(cx, 0.12, 0.5);
+        footG.add(claw);
+      }
+      footG.position.set(side * 0.56, 0, 0.06);
+      root.add(footG);
+    }
 
-    const torsoGeo = new THREE.CylinderGeometry(0.95, 1.15, 1.65, 12);
+    // Torso esculpido con LatheGeometry + coraza pectoral + núcleo elemental
+    const torsoProfile = [
+      new THREE.Vector2(0.0, 0.0),
+      new THREE.Vector2(0.95, 0.05),
+      new THREE.Vector2(0.84, 0.5),
+      new THREE.Vector2(1.18, 1.1),
+      new THREE.Vector2(1.24, 1.48),
+      new THREE.Vector2(0.88, 1.72),
+      new THREE.Vector2(0.0, 1.74),
+    ];
+    const torsoGeo = new THREE.LatheGeometry(torsoProfile, 16);
     const torso = new THREE.Mesh(torsoGeo, hullMat);
-    torso.position.y = 1.22;
+    torso.position.y = 0.65;
+    torso.scale.set(1.06, 1.0, 0.84);
 
-    const coreGeo = new THREE.OctahedronGeometry(0.38, 0);
+    const beltGeo = new THREE.TorusGeometry(0.92, 0.14, 10, 20);
+    const belt = new THREE.Mesh(beltGeo, armorMat);
+    belt.rotation.x = Math.PI / 2;
+    belt.position.y = 0.92;
+    belt.scale.set(1.05, 0.85, 1);
+
+    const chestPlateGeo = new THREE.BoxGeometry(1.65, 0.72, 0.42);
+    const chestPlate = new THREE.Mesh(chestPlateGeo, armorMat);
+    chestPlate.position.set(0, 1.72, 0.72);
+
+    const coreGeo = new THREE.OctahedronGeometry(0.42, 0);
     const core = new THREE.Mesh(coreGeo, coreMat);
-    core.position.set(0, 1.32, 0.98);
+    core.name = 'BossCore';
+    core.position.set(0, 1.72, 0.98);
 
-    const headGeo = new THREE.BoxGeometry(1.05, 0.85, 0.95);
-    const head = new THREE.Mesh(headGeo, hullMat);
-    head.position.y = 2.38;
+    const coreRingGeo = new THREE.TorusGeometry(0.56, 0.075, 8, 22);
+    const coreRing = new THREE.Mesh(coreRingGeo, armorMat);
+    coreRing.position.set(0, 1.72, 0.96);
 
-    const eyeGeo = new THREE.BoxGeometry(0.24, 0.14, 0.12);
+    // Cabeza blindada + visor/ojos brillantes + cuernos curvados TubeGeometry
+    const headGroup = new THREE.Group();
+    headGroup.name = 'BossHead';
+    headGroup.position.set(0, 2.74, 0.08);
+
+    const helmGeo = new THREE.DodecahedronGeometry(0.68, 1);
+    const helm = new THREE.Mesh(helmGeo, hullMat);
+    helm.scale.set(1.12, 0.95, 1.0);
+
+    const jawGeo = new THREE.BoxGeometry(0.88, 0.34, 0.76);
+    const jaw = new THREE.Mesh(jawGeo, armorMat);
+    jaw.position.set(0, -0.34, 0.18);
+
+    const eyeGeo = new THREE.BoxGeometry(0.28, 0.14, 0.14);
     const eyeL = new THREE.Mesh(eyeGeo, coreMat);
-    eyeL.position.set(-0.26, 2.46, 0.48);
+    eyeL.position.set(-0.26, 0.08, 0.62);
+    eyeL.rotation.z = -0.18;
     const eyeR = new THREE.Mesh(eyeGeo, coreMat);
-    eyeR.position.set(0.26, 2.46, 0.48);
+    eyeR.position.set(0.26, 0.08, 0.62);
+    eyeR.rotation.z = 0.18;
 
-    const hornGeo = new THREE.ConeGeometry(0.22, 0.85, 8);
-    const hornL = new THREE.Mesh(hornGeo, armorMat);
-    hornL.position.set(-0.58, 2.98, 0);
-    hornL.rotation.z = 0.42;
-    const hornR = new THREE.Mesh(hornGeo, armorMat);
-    hornR.position.set(0.58, 2.98, 0);
-    hornR.rotation.z = -0.42;
+    headGroup.add(helm, jaw, eyeL, eyeR);
 
-    const shoulderGeo = new THREE.SphereGeometry(0.42, 10, 10);
-    const shL = new THREE.Mesh(shoulderGeo, armorMat);
-    shL.position.set(-1.18, 1.82, 0);
-    const shR = new THREE.Mesh(shoulderGeo, armorMat);
-    shR.position.set(1.18, 1.82, 0);
+    for (const side of [-1, 1]) {
+      const hornCurve = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(side * 0.48, 0.32, 0.0),
+        new THREE.Vector3(side * 0.88, 0.75, -0.08),
+        new THREE.Vector3(side * 0.96, 1.24, 0.18),
+      ]);
+      const hornGeo = new THREE.TubeGeometry(hornCurve, 10, 0.12, 8, false);
+      const horn = new THREE.Mesh(hornGeo, armorMat);
+      headGroup.add(horn);
+      this.disposableGeometries.push(hornGeo);
+    }
 
-    const armGeo = new THREE.CapsuleGeometry(0.24, 0.72, 6, 8);
-    const armL = new THREE.Mesh(armGeo, hullMat);
-    armL.position.set(-1.26, 1.15, 0.12);
-    armL.rotation.z = 0.25;
-    const armR = new THREE.Mesh(armGeo, hullMat);
-    armR.position.set(1.26, 1.15, 0.12);
-    armR.rotation.z = -0.25;
+    // Hombreras monumentales + brazos acorazados articulados
+    const pauldronGeo = new THREE.DodecahedronGeometry(0.56, 0);
+    const spikeGeo = new THREE.ConeGeometry(0.14, 0.58, 6);
+    const armUpperGeo = new THREE.CapsuleGeometry(0.24, 0.56, 6, 8);
+    const gauntletGeo = new THREE.BoxGeometry(0.52, 0.68, 0.56);
 
-    root.add(footL, footR, torso, core, head, eyeL, eyeR, hornL, hornR, shL, shR, armL, armR);
-    this.disposableGeometries.push(footGeo, torsoGeo, coreGeo, headGeo, eyeGeo, hornGeo, shoulderGeo, armGeo);
+    for (const side of [-1, 1]) {
+      const sh = new THREE.Group();
+      const pMesh = new THREE.Mesh(pauldronGeo, armorMat);
+      pMesh.scale.set(1.15, 0.82, 1.0);
+      const sp1 = new THREE.Mesh(spikeGeo, coreMat);
+      sp1.position.set(side * 0.18, 0.52, 0);
+      sp1.rotation.z = -side * 0.45;
+      sh.add(pMesh, sp1);
+      sh.position.set(side * 1.38, 2.08, 0);
+      root.add(sh);
 
-    if (isStorm) {
-      const wingGeo = new THREE.BoxGeometry(0.95, 0.22, 0.45);
-      const wingL = new THREE.Mesh(wingGeo, armorMat);
-      wingL.position.set(-1.55, 2.05, -0.22);
-      wingL.rotation.z = 0.48;
-      const wingR = new THREE.Mesh(wingGeo, armorMat);
-      wingR.position.set(1.55, 2.05, -0.22);
-      wingR.rotation.z = -0.48;
-      const haloGeo = new THREE.TorusGeometry(0.75, 0.08, 8, 20);
-      const halo = new THREE.Mesh(haloGeo, coreMat);
-      halo.position.set(0, 2.5, -0.58);
-      root.add(wingL, wingR, halo);
-      this.disposableGeometries.push(wingGeo, haloGeo);
-    } else if (!isDemon) {
-      const crownGeo = new THREE.ConeGeometry(0.25, 0.75, 4);
-      const crown = new THREE.Mesh(crownGeo, armorMat);
-      crown.position.set(0, 3.12, 0);
-      root.add(crown);
-      this.disposableGeometries.push(crownGeo);
+      const armG = new THREE.Group();
+      armG.name = side === -1 ? 'BossArmL' : 'BossArmR';
+      const upper = new THREE.Mesh(armUpperGeo, hullMat);
+      upper.position.y = -0.36;
+      const gaunt = new THREE.Mesh(gauntletGeo, armorMat);
+      gaunt.position.set(0, -0.84, 0.12);
+      armG.add(upper, gaunt);
+      armG.position.set(side * 1.44, 1.88, 0.08);
+      armG.rotation.z = side * 0.2;
+      root.add(armG);
+    }
+
+    root.add(torso, belt, chestPlate, core, coreRing, headGroup);
+    this.disposableGeometries.push(
+      bootGeo,
+      greaveGeo,
+      clawGeo,
+      torsoGeo,
+      beltGeo,
+      chestPlateGeo,
+      coreGeo,
+      coreRingGeo,
+      helmGeo,
+      jawGeo,
+      eyeGeo,
+      pauldronGeo,
+      spikeGeo,
+      armUpperGeo,
+      gauntletGeo
+    );
+
+    if (isDemon) {
+      // Alas demoníacas biseladas + cola dracónica ardiente
+      const wingShape = new THREE.Shape();
+      wingShape.moveTo(0, 0);
+      wingShape.lineTo(1.85, 1.25);
+      wingShape.lineTo(1.55, 0.25);
+      wingShape.lineTo(1.1, -0.55);
+      wingShape.lineTo(0.45, -0.2);
+      wingShape.closePath();
+      const wingGeo = new THREE.ExtrudeGeometry(wingShape, {
+        depth: 0.12,
+        bevelEnabled: true,
+        bevelThickness: 0.04,
+        bevelSize: 0.04,
+        bevelSegments: 2,
+      });
+      for (const side of [-1, 1]) {
+        const wPivot = new THREE.Group();
+        wPivot.name = side === -1 ? 'BossWingL' : 'BossWingR';
+        const wing = new THREE.Mesh(wingGeo, hullMat);
+        if (side === -1) wing.scale.x = -1;
+        wPivot.add(wing);
+        wPivot.position.set(side * 0.55, 1.9, -0.65);
+        root.add(wPivot);
+      }
+
+      const tailCurve = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(0, 0.72, -0.78),
+        new THREE.Vector3(0, 0.45, -1.45),
+        new THREE.Vector3(0.28, 0.85, -1.95),
+      ]);
+      const tailGeo = new THREE.TubeGeometry(tailCurve, 10, 0.13, 8, false);
+      const tail = new THREE.Mesh(tailGeo, hullMat);
+      const tipGeo = new THREE.ConeGeometry(0.22, 0.48, 4);
+      const tip = new THREE.Mesh(tipGeo, coreMat);
+      tip.position.set(0.28, 1.05, -2.02);
+      tip.rotation.x = -0.6;
+      root.add(tail, tip);
+      this.disposableGeometries.push(wingGeo, tailGeo, tipGeo);
+    } else if (isStorm) {
+      // Alas de tormenta multi-filo + aureola rúnica giratoria
+      const featherShape = new THREE.Shape();
+      featherShape.moveTo(0, 0);
+      featherShape.lineTo(2.05, 0.95);
+      featherShape.lineTo(1.7, 0.15);
+      featherShape.lineTo(2.1, -0.25);
+      featherShape.lineTo(0.85, -0.55);
+      featherShape.closePath();
+      const wingGeo = new THREE.ExtrudeGeometry(featherShape, {
+        depth: 0.09,
+        bevelEnabled: true,
+        bevelThickness: 0.03,
+        bevelSize: 0.03,
+        bevelSegments: 2,
+      });
+      for (const side of [-1, 1]) {
+        const wPivot = new THREE.Group();
+        wPivot.name = side === -1 ? 'BossWingL' : 'BossWingR';
+        const wing = new THREE.Mesh(wingGeo, armorMat);
+        if (side === -1) wing.scale.x = -1;
+        wPivot.add(wing);
+        wPivot.position.set(side * 0.62, 2.02, -0.62);
+        root.add(wPivot);
+      }
+
+      const haloGroup = new THREE.Group();
+      haloGroup.name = 'BossHalo';
+      haloGroup.position.set(0, 2.48, -0.78);
+      const halo1Geo = new THREE.TorusGeometry(1.18, 0.09, 8, 28);
+      const halo1 = new THREE.Mesh(halo1Geo, coreMat);
+      const halo2Geo = new THREE.TorusGeometry(0.86, 0.065, 8, 24);
+      const halo2 = new THREE.Mesh(halo2Geo, armorMat);
+      haloGroup.add(halo1, halo2);
+      root.add(haloGroup);
+      this.disposableGeometries.push(wingGeo, halo1Geo, halo2Geo);
+    } else {
+      // Titán Boreal: Corona glacial real biselada + cristales dorsales de glaciar
+      const crownShape = new THREE.Shape();
+      crownShape.moveTo(-0.62, 0);
+      crownShape.lineTo(-0.56, 0.72);
+      crownShape.lineTo(-0.28, 0.35);
+      crownShape.lineTo(0, 0.95);
+      crownShape.lineTo(0.28, 0.35);
+      crownShape.lineTo(0.56, 0.72);
+      crownShape.lineTo(0.62, 0);
+      crownShape.closePath();
+      const crownGeo = new THREE.ExtrudeGeometry(crownShape, {
+        depth: 0.24,
+        bevelEnabled: true,
+        bevelThickness: 0.05,
+        bevelSize: 0.04,
+        bevelSegments: 2,
+      });
+      crownGeo.center();
+      const crown = new THREE.Mesh(crownGeo, coreMat);
+      crown.position.set(0, 0.92, 0.08);
+      headGroup.add(crown);
+
+      const backShardGeo = new THREE.OctahedronGeometry(0.45, 0);
+      for (const sx of [-0.62, 0, 0.62]) {
+        const shard = new THREE.Mesh(backShardGeo, coreMat);
+        shard.scale.set(0.75, sx === 0 ? 2.2 : 1.65, 0.75);
+        shard.position.set(sx, 2.38, -0.72);
+        shard.rotation.z = -sx * 0.42;
+        shard.rotation.x = -0.25;
+        root.add(shard);
+      }
+      this.disposableGeometries.push(crownGeo, backShardGeo);
     }
 
     root.traverse((c) => {
@@ -3945,6 +5875,7 @@ export class SnowBrosEngine {
       this.levelGroup.remove(this.levelGroup.children[0]);
     }
     for (const e of this.enemies) {
+      if (e.flameBreathGroup) this.fxGroup.remove(e.flameBreathGroup);
       this.actorsGroup.remove(e.mesh, e.shadow);
     }
     this.enemies = [];
@@ -3978,6 +5909,12 @@ export class SnowBrosEngine {
     for (const id of Array.from(this.windRigs.keys())) {
       this.disposeWindRig(id);
     }
+    if (this.towerLavaGroup) {
+      this.fxGroup.remove(this.towerLavaGroup);
+      this.towerLavaGroup = null;
+      this.towerLavaLight = null;
+    }
+    this.clearGhost();
   }
 
   private applyThemeAtmosphere(theme: LevelDef['theme'], isBoss = false): void {
@@ -3989,6 +5926,7 @@ export class SnowBrosEngine {
         zenith: string;
         horizon: string;
         aurora: string;
+        aurora2: string;
         auroraAmp: number;
         ground: number;
         groundEmissive: number;
@@ -4007,78 +5945,82 @@ export class SnowBrosEngine {
         flake: number;
       }
     > = {
+      desert: {
+        skyFog: '#3d2214',
+        zenith: '#162c52',
+        horizon: '#d97706',
+        aurora: '#fde68a',
+        aurora2: '#f59e0b',
+        auroraAmp: 0.28,
+        ground: 0x7c4a1d,
+        groundEmissive: 0x2b1305,
+        pillar: 0x8c5321,
+        frameTrim: 0xfbbf24,
+        stone: 0x9e5f2b,
+        snowTop: 0xfef08a,
+        trim: 0xf59e0b,
+        trimEmissive: 0xb45309,
+        cloud: 0xfef3c7,
+        cloudEmissive: 0x78350f,
+        hemiSky: 0xfde68a,
+        hemiGround: 0x451a03,
+        keyColor: 0xfff7ed,
+        rimColor: 0xf59e0b,
+        flake: 0xfde68a,
+      },
+      jungle: {
+        skyFog: '#0c261f',
+        zenith: '#051914',
+        horizon: '#145341',
+        aurora: '#4ade80',
+        aurora2: '#2dd4bf',
+        auroraAmp: 0.4,
+        ground: 0x133828,
+        groundEmissive: 0x051c12,
+        pillar: 0x2b4a3a,
+        frameTrim: 0x34d399,
+        stone: 0x3b5949,
+        snowTop: 0x86efac,
+        trim: 0x34d399,
+        trimEmissive: 0x059669,
+        cloud: 0xd1fae5,
+        cloudEmissive: 0x064e3b,
+        hemiSky: 0x6ee7b7,
+        hemiGround: 0x052e16,
+        keyColor: 0xf0fdf4,
+        rimColor: 0x10b981,
+        flake: 0xd9f99d,
+      },
       ice: {
-        skyFog: '#132847',
-        zenith: '#081833',
-        horizon: '#1e5280',
-        aurora: '#38bdf8',
-        auroraAmp: 0.48,
+        skyFog: '#0e1f3d',
+        zenith: '#060f26',
+        horizon: '#164e63',
+        aurora: '#34d399',
+        aurora2: '#a855f7',
+        auroraAmp: 0.78,
         ground: 0x162f52,
         groundEmissive: 0x071426,
         pillar: 0x2b4b75,
         frameTrim: 0x93c5fd,
         stone: 0x3b5f8f,
         snowTop: 0xf1f7ff,
-        trim: 0x7dd3fc,
+        trim: 0x5eead4,
         trimEmissive: 0x0284c7,
-        cloud: 0xe2e8f0,
-        cloudEmissive: 0x334155,
+        cloud: 0xcbd5e1,
+        cloudEmissive: 0x1e293b,
         hemiSky: 0xa5d8ff,
         hemiGround: 0x1e293b,
         keyColor: 0xfff3db,
-        rimColor: 0x60a5fa,
+        rimColor: 0x2dd4bf,
         flake: 0xe0f2fe,
       },
-      volcano: {
-        skyFog: '#311420',
-        zenith: '#180912',
-        horizon: '#7c2d12',
-        aurora: '#fb923c',
-        auroraAmp: 0.42,
-        ground: 0x241319,
-        groundEmissive: 0x451208,
-        pillar: 0x472832,
-        frameTrim: 0xfdba74,
-        stone: 0x5c3640,
-        snowTop: 0xfed7aa,
-        trim: 0xfb923c,
-        trimEmissive: 0xea580c,
-        cloud: 0x9a6b73,
-        cloudEmissive: 0x431407,
-        hemiSky: 0xfdba74,
-        hemiGround: 0x2b1116,
-        keyColor: 0xffedd5,
-        rimColor: 0xf97316,
-        flake: 0xfdba74,
-      },
-      storm: {
-        skyFog: '#1a1640',
-        zenith: '#0a0724',
-        horizon: '#312e81',
-        aurora: '#2dd4bf',
-        auroraAmp: 0.62,
-        ground: 0x171436,
-        groundEmissive: 0x1e1b4b,
-        pillar: 0x352b63,
-        frameTrim: 0xa5b4fc,
-        stone: 0x483b7a,
-        snowTop: 0xe0e7ff,
-        trim: 0x5eead4,
-        trimEmissive: 0x7c3aed,
-        cloud: 0xa5b4fc,
-        cloudEmissive: 0x312e81,
-        hemiSky: 0xc4b5fd,
-        hemiGround: 0x1e1b4b,
-        keyColor: 0xf5f3ff,
-        rimColor: 0x2dd4bf,
-        flake: 0xa5f3fc,
-      },
       glacial: {
-        skyFog: '#0b2538',
-        zenith: '#040d1f',
+        skyFog: '#081b2e',
+        zenith: '#030817',
         horizon: '#0f766e',
         aurora: '#5eead4',
-        auroraAmp: 0.78,
+        aurora2: '#c084fc',
+        auroraAmp: 0.95,
         ground: 0x102a42,
         groundEmissive: 0x062c2b,
         pillar: 0x264b6e,
@@ -4107,7 +6049,8 @@ export class SnowBrosEngine {
       this.skyDomeMat.uniforms.uZenith.value.set(p.zenith);
       this.skyDomeMat.uniforms.uHorizon.value.set(p.horizon);
       this.skyDomeMat.uniforms.uAurora.value.set(p.aurora);
-      this.skyDomeMat.uniforms.uAuroraAmp.value = p.auroraAmp + (isBoss ? 0.22 : 0);
+      this.skyDomeMat.uniforms.uAurora2.value.set(p.aurora2);
+      this.skyDomeMat.uniforms.uAuroraAmp.value = p.auroraAmp + (isBoss ? 0.2 : 0);
     }
     if (this.backdropGroundMat) {
       this.backdropGroundMat.color.setHex(p.ground);
@@ -4141,14 +6084,14 @@ export class SnowBrosEngine {
       this.rimLight.intensity = isBoss ? 1.35 : 0.95;
     }
 
+    if (this.desertIslandGroup) {
+      this.desertIslandGroup.visible = theme === 'desert';
+    }
+    if (this.jungleIslandGroup) {
+      this.jungleIslandGroup.visible = theme === 'jungle';
+    }
     if (this.iceIslandGroup) {
       this.iceIslandGroup.visible = theme === 'ice' || theme === 'glacial';
-    }
-    if (this.volcanoIslandGroup) {
-      this.volcanoIslandGroup.visible = theme === 'volcano';
-    }
-    if (this.stormIslandGroup) {
-      this.stormIslandGroup.visible = theme === 'storm' || theme === 'glacial';
     }
   }
 
@@ -4190,6 +6133,85 @@ export class SnowBrosEngine {
       this.disposableGeometries.push(stoneGeo, snowTopGeo, trimGeo);
     }
 
+    this.towerScrollY = def.isTowerClimb ? -2.2 : 0;
+    this.towerScrollGrace = def.isTowerClimb ? 2.8 : 0;
+    this.towerSummitReached = false;
+    this.towerPendingSpawns = [];
+    this.towerHudPct = def.isTowerClimb ? 0 : -1;
+    this.towerPuzzleTimer = 0;
+    const topY = def.towerTopY ?? 28.8;
+    this.towerMaxScrollY = def.isTowerClimb ? Math.max(0, topY - 0.72) : 0;
+
+    if (def.isTowerClimb) {
+      // Muros laterales altos y balizas de altura para acompañar la escalada vertical de la torre
+      const ceilH = (def.towerCeilingY ?? 39) + 6;
+      const extH = Math.max(8, ceilH - 13.6);
+      const extColGeo = new THREE.BoxGeometry(1.45, extH, 2.8);
+      const rungGeo = new THREE.BoxGeometry(0.42, 0.22, 0.42);
+      this.disposableGeometries.push(extColGeo, rungGeo);
+
+      for (const side of [-1, 1]) {
+        const extCol = new THREE.Mesh(extColGeo, this.pillarMat);
+        extCol.position.set(side * (ARENA_HALF_W + 0.78), 13.6 + extH * 0.5, 0);
+        extCol.castShadow = true;
+        extCol.receiveShadow = true;
+        this.levelGroup.add(extCol);
+
+        for (let hy = 15.5; hy < ceilH - 2; hy += 4.2) {
+          const sconce = new THREE.Mesh(rungGeo, this.iceTrimMat);
+          sconce.position.set(side * (ARENA_HALF_W - 0.02), hy, 0.78);
+          this.levelGroup.add(sconce);
+        }
+      }
+
+      // Arco luminoso que señala la Cámara de la Cima
+      const archPillarGeo = new THREE.BoxGeometry(0.65, 5.4, 0.65);
+      const archBeamGeo = new THREE.BoxGeometry(20.6, 0.55, 0.72);
+      const beaconGeo = new THREE.OctahedronGeometry(0.62, 0);
+      this.disposableGeometries.push(archPillarGeo, archBeamGeo, beaconGeo);
+
+      const archL = new THREE.Mesh(archPillarGeo, this.frameTrimMat);
+      archL.position.set(-9.9, topY + 2.7, -1.75);
+      const archR = new THREE.Mesh(archPillarGeo, this.frameTrimMat);
+      archR.position.set(9.9, topY + 2.7, -1.75);
+      const archBeam = new THREE.Mesh(archBeamGeo, this.iceTrimMat);
+      archBeam.position.set(0, topY + 5.45, -1.75);
+      const beacon = new THREE.Mesh(beaconGeo, this.iceTrimMat);
+      beacon.position.set(0, topY + 6.35, -1.75);
+      this.levelGroup.add(archL, archR, archBeam, beacon);
+
+      // Mar de lava fundida y lenguas de fuego vivo ascendentes (siempre debajo de la cámara para no tapar la visión)
+      const lavaGroup = new THREE.Group();
+      const surfaceMesh = new THREE.Mesh(this.towerLavaSurfaceGeo, this.towerLavaFluidShaderMat);
+      const frontCurtain = new THREE.Mesh(this.towerLavaCurtainGeo, this.towerLavaFluidShaderMat);
+      frontCurtain.position.set(0, 0, 2.22);
+      const backCurtain = new THREE.Mesh(this.towerLavaCurtainGeo, this.towerLavaFluidShaderMat);
+      backCurtain.position.set(0, 0, -2.22);
+      backCurtain.rotation.y = Math.PI;
+
+      const frontFire = new THREE.Mesh(this.towerFireRibbonGeo, this.towerLiveFireShaderMat);
+      frontFire.position.set(0, 0, 1.82);
+      frontFire.scale.set(1, 0.76, 1);
+
+      const midFire = new THREE.Mesh(this.towerFireRibbonGeo, this.towerLiveFireShaderMat);
+      midFire.position.set(0, 0, 0.25);
+      midFire.rotation.y = Math.PI;
+      midFire.scale.set(1, 1.02, 1);
+
+      const backFire = new THREE.Mesh(this.towerFireRibbonGeo, this.towerLiveFireShaderMat);
+      backFire.position.set(0, 0, -1.35);
+      backFire.scale.set(1, 1.15, 1);
+
+      const lavaLight = new THREE.PointLight(0xff5a00, 4.0, 18, 1.45);
+      lavaLight.position.set(0, 1.35, 2.2);
+
+      lavaGroup.add(surfaceMesh, frontCurtain, backCurtain, frontFire, midFire, backFire, lavaLight);
+      lavaGroup.position.set(0, this.towerScrollY, 0);
+      this.fxGroup.add(lavaGroup);
+      this.towerLavaGroup = lavaGroup;
+      this.towerLavaLight = lavaLight;
+    }
+
     this.player.x = 0;
     this.player.y = 0;
     this.player.vx = 0;
@@ -4205,8 +6227,31 @@ export class SnowBrosEngine {
     this.giantHudSec = 0;
     this.resetGiantVisuals();
 
-    for (const sp of def.spawns) {
-      this.spawnEnemy(sp.x, sp.y, sp.type, sp.dir, 1.0);
+    if (this.camera) {
+      this.camera.position.set(0, 6.1, 23.5);
+      this.camera.lookAt(0, 5.3, 0);
+    }
+    if (this.keyLight) {
+      this.keyLight.position.set(10, 22, 14);
+      this.keyLight.target.position.set(0, 5, 0);
+      this.keyLight.target.updateMatrixWorld();
+    }
+
+    if (def.isTowerClimb) {
+      const sorted = [...def.spawns].sort((a, b) => a.y - b.y);
+      for (const sp of sorted) {
+        if (sp.y <= 11.8) {
+          this.spawnEnemy(sp.x, sp.y, sp.type, sp.dir, 1.0);
+        } else {
+          this.towerPendingSpawns.push(sp);
+        }
+      }
+    } else {
+      for (let sIdx = 0; sIdx < def.spawns.length; sIdx++) {
+        const sp = def.spawns[sIdx];
+        const dropY = def.boss ? 10.6 + (sIdx % 2) * 1.1 : sp.y;
+        this.spawnEnemy(sp.x, dropY, sp.type, sp.dir, 1.0, Boolean(def.boss));
+      }
     }
 
     if (def.boss) {
@@ -4235,13 +6280,17 @@ export class SnowBrosEngine {
       };
     }
 
-    this.levelTotalInitialEnemies = def.boss ? 0 : def.spawns.length;
+    this.levelTotalInitialEnemies = def.boss || def.isTowerClimb ? 0 : def.spawns.length;
     this.singleThrowBroken = false;
     this.currentLaunchId = 0;
     this.launchKillCounts.clear();
     this.bonusRainTimer = 0;
     this.bonusRainHudSec = 0;
     this.bonusRainTriggered = false;
+    this.quadHelperTimer = 0;
+    this.levelTimeRemaining = 180;
+    this.levelTimerHudSec = 180;
+    this.clearGhost();
 
     this.comboCount = 0;
     this.bannerText = def.boss ? `Jefe · ${def.boss.name}` : `Nivel ${this.levelIndex + 1} · ${def.name}`;
@@ -4253,12 +6302,25 @@ export class SnowBrosEngine {
     }, 2000);
   }
 
-  private spawnEnemy(x: number, y: number, type: EnemyKind, dir: 1 | -1, speedScale: number): void {
+  private spawnEnemy(
+    x: number,
+    y: number,
+    type: EnemyKind,
+    dir: 1 | -1,
+    speedScale: number,
+    withParachute = false
+  ): void {
     const group = new THREE.Group();
     const tplKey: CustomModelTarget | null = type === 'red' ? 'enemyRed' : type === 'blue' ? 'enemyBlue' : null;
     const tpl = tplKey ? this.customTemplates[tplKey] : undefined;
     const bodyVisual = tpl ? tpl.group.clone(true) : this.buildEnemyProceduralModel(type);
     group.add(bodyVisual);
+
+    let parachuteMesh: THREE.Group | null = null;
+    if (withParachute) {
+      parachuteMesh = this.buildParachuteRig();
+      group.add(parachuteMesh);
+    }
 
     const crustGeo = new THREE.DodecahedronGeometry(0.68, 1);
     const snowCrust = new THREE.Mesh(crustGeo, this.crustMats.snow);
@@ -4281,25 +6343,46 @@ export class SnowBrosEngine {
     auraRing.visible = false;
     group.add(auraRing);
 
-    let tornadoMesh: THREE.Mesh | null = null;
+    let tornadoMesh: THREE.Group | null = null;
     if (type === 'monkey') {
-      const tornGeo = new THREE.CylinderGeometry(1.08, 0.24, 1.85, 14, 1, true);
-      const tornMat = new THREE.MeshBasicMaterial({
-        color: 0x38bdf8,
-        transparent: true,
-        opacity: 0.62,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-      });
-      tornadoMesh = new THREE.Mesh(tornGeo, tornMat);
-      tornadoMesh.position.y = 0.92;
+      tornadoMesh = this.buildRealisticTornadoGroup();
       tornadoMesh.visible = false;
       group.add(tornadoMesh);
-      this.disposableGeometries.push(tornGeo);
-      this.disposableMaterials.push(tornMat);
     }
 
-    const shadow = this.createContactShadow(0.6);
+    let flameBreathGroup: THREE.Group | null = null;
+    if (type === 'yellowMonkey') {
+      flameBreathGroup = this.buildFlameBreathGroup();
+      this.fxGroup.add(flameBreathGroup);
+    }
+
+    let ninjaSlashGroup: THREE.Group | null = null;
+    if (type === 'ninja') {
+      ninjaSlashGroup = this.buildNinjaSlashRig();
+      group.add(ninjaSlashGroup);
+    }
+
+    let quadRuneGroup: THREE.Group | null = null;
+    if (type === 'quadFire') {
+      quadRuneGroup = this.buildQuadRuneRig();
+      group.add(quadRuneGroup);
+    }
+
+    const hpPips: THREE.Mesh[] = [];
+    if (type === 'quadFire') {
+      const pipGeo = new THREE.OctahedronGeometry(0.14, 0);
+      this.disposableGeometries.push(pipGeo);
+      for (let p = 0; p < 2; p++) {
+        const pipMat = new THREE.MeshBasicMaterial({ color: 0xfef08a });
+        this.disposableMaterials.push(pipMat);
+        const pip = new THREE.Mesh(pipGeo, pipMat);
+        pip.position.set((p - 0.5) * 0.42, 1.82, 0);
+        group.add(pip);
+        hpPips.push(pip);
+      }
+    }
+
+    const shadow = this.createContactShadow(type === 'quadFire' ? 0.78 : 0.6);
     this.actorsGroup.add(group, shadow);
     this.disposableGeometries.push(crustGeo, ballGeo, auraGeo);
     this.disposableMaterials.push(auraMat);
@@ -4307,22 +6390,33 @@ export class SnowBrosEngine {
     const baseSpeed =
       (type === 'blue' || type === 'monkey'
         ? 4.4
-        : type === 'ninja'
-          ? 3.8
-          : type === 'armored'
-            ? 3.5
-            : type === 'flame' || type === 'pyroDrop'
-              ? 3.1
-              : 2.95) * speedScale;
+        : type === 'blueBird'
+          ? 4.3
+          : type === 'ninja'
+            ? 3.8
+            : type === 'yellowMonkey'
+              ? 3.55
+              : type === 'armored'
+                ? 3.5
+                : type === 'quadFire'
+                  ? 2.65
+                  : type === 'flame' || type === 'pyroDrop'
+                    ? 3.1
+                    : 2.95) * speedScale;
+    const maxHp = type === 'quadFire' ? 2 : 1;
+    const surfBelow = type === 'blueBird' ? this.findSurfaceBelow(x, y + 0.1) : y;
+    const birdStartsInAir = type === 'blueBird' && !withParachute && y - surfBelow > 0.45;
+    const initialBirdSkyY = Math.max(8.8, y);
+
     this.enemies.push({
       id: this.nextEnemyId++,
       type,
       x,
       y,
       vx: dir * baseSpeed,
-      vy: 0,
+      vy: withParachute ? -2.35 : 0,
       facing: dir,
-      grounded: true,
+      grounded: !withParachute && !birdStartsInAir,
       freezeLevel: 0,
       captureElement: this.selectedHero.id,
       thawTimer: 0,
@@ -4335,11 +6429,31 @@ export class SnowBrosEngine {
       rollAge: 0,
       comboKills: 0,
       launchId: null,
-      specialMode: 'none',
-      specialTimer: 0,
+      specialMode: birdStartsInAir ? 'birdSkyPass' : 'none',
+      specialTimer: birdStartsInAir ? 3.2 : 0,
+      specialDirX: dir,
+      specialDirY: 0,
+      birdEggsRemaining: birdStartsInAir ? 1 + Math.floor(Math.random() * 3) : 0,
+      birdEggTimer: birdStartsInAir ? 0.55 : 0,
+      birdSkyY: initialBirdSkyY,
       tornadoMesh,
+      flameBreathGroup,
+      ninjaSlashGroup,
+      quadRuneGroup,
+      parachuting: withParachute,
+      parachuteMesh,
+      hp: maxHp,
+      maxHp,
+      hitCooldown: 0,
+      lastHitRollId: null,
+      hpPips,
       aiJumpCooldown: 1.5 + Math.random() * 2.5,
-      attackCooldown: 1.8 + Math.random() * 1.6,
+      attackCooldown:
+        type === 'quadFire'
+          ? 2.2
+          : type === 'blueBird'
+            ? 1.1 + Math.random() * 1.3
+            : 1.8 + Math.random() * 1.6,
       walkCycle: Math.random() * 6,
       mesh: group,
       bodyVisual,
@@ -4356,10 +6470,69 @@ export class SnowBrosEngine {
     if (!found) return;
     this.selectedHero = found;
     this.rebuildPlayerAppearance();
+    this.worldMap?.syncHeroIfNeeded(found);
     this.emitHud();
   }
 
-  public startGame(mode: GameMode, heroId?: ElementalHeroId, startLevel = 0): void {
+  public openWorldMap(heroId?: ElementalHeroId): void {
+    if (heroId) {
+      const found = HERO_ROSTER.find((h) => h.id === heroId);
+      if (found) {
+        this.selectedHero = found;
+        this.rebuildPlayerAppearance();
+      }
+    }
+    this.clearGhost();
+    this.mode = 'story';
+    this.phase = 'worldMap';
+    this.bannerText = null;
+    this.renderer.domElement.style.cursor = 'default';
+    this.worldMap.syncHeroIfNeeded(this.selectedHero);
+    this.handleResize();
+    this.clock.getDelta();
+    this.emitHud();
+  }
+
+  public worldMapStep(delta: -1 | 1): void {
+    if (this.phase !== 'worldMap') return;
+    const moved = this.worldMap.stepDirection(delta);
+    if (!moved && delta > 0) {
+      const snap = this.worldMap.getSnapshot();
+      if (snap.currentLevel < LEVELS.length) {
+        this.bannerText = `Completa el nivel ${snap.currentLevel} para avanzar`;
+        this.emitHud();
+      }
+    } else if (moved) {
+      this.bannerText = null;
+      this.emitHud();
+    }
+  }
+
+  public worldMapToggleOverview(): void {
+    if (this.phase !== 'worldMap') return;
+    this.worldMap.toggleOverviewCamera();
+  }
+
+  public worldMapPlayCurrent(): void {
+    if (this.phase !== 'worldMap') return;
+    const idx = this.worldMap.getCurrentLevelIndex();
+    this.renderer.domElement.style.cursor = 'default';
+    this.startGame('story', this.selectedHero.id, idx, true);
+  }
+
+  public async loadWorldMapIslandGlb(
+    island: 1 | 2 | 3,
+    file: File
+  ): Promise<{ foundNodes: number[] }> {
+    return this.worldMap.loadIslandGlbFromFile(island, file);
+  }
+
+  public startGame(
+    mode: GameMode,
+    heroId?: ElementalHeroId,
+    startLevel = 0,
+    keepStoryScore = false
+  ): void {
     if (heroId) {
       const found = HERO_ROSTER.find((h) => h.id === heroId);
       if (found) {
@@ -4368,7 +6541,9 @@ export class SnowBrosEngine {
       }
     }
     this.mode = mode;
-    this.score = 0;
+    if (!keepStoryScore) {
+      this.score = 0;
+    }
     this.lives = 3;
     this.comboCount = 0;
     this.player.speedTimer = 0;
@@ -4378,6 +6553,7 @@ export class SnowBrosEngine {
     this.player.giantScale = 1.0;
     this.giantHudSec = 0;
     this.resetGiantVisuals();
+    this.renderer.domElement.style.cursor = 'default';
     this.loadLevel(startLevel);
 
     const def = LEVELS[this.levelIndex];
@@ -4400,6 +6576,7 @@ export class SnowBrosEngine {
   public returnToTitle(): void {
     this.phase = 'title';
     this.bannerText = null;
+    this.renderer.domElement.style.cursor = 'default';
     if (this.player) {
       this.player.speedTimer = 0;
       this.player.powerTimer = 0;
@@ -4438,10 +6615,41 @@ export class SnowBrosEngine {
     this.virtualInput[key] = active;
   }
 
+  public clearVirtualInputs(): void {
+    this.virtualInput.left = false;
+    this.virtualInput.right = false;
+    this.virtualInput.jump = false;
+    this.virtualInput.shoot = false;
+    this.virtualInput.down = false;
+  }
+
+  public forceResize(): void {
+    this.handleResize();
+  }
+
   private handleKeyDown(e: KeyboardEvent): void {
     const code = e.code;
     if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(code)) {
       if (this.phase !== 'title') e.preventDefault();
+    }
+    if (this.phase === 'worldMap') {
+      if (code === 'ArrowRight' || code === 'KeyD' || code === 'ArrowUp' || code === 'KeyW') {
+        this.worldMapStep(1);
+        return;
+      }
+      if (code === 'ArrowLeft' || code === 'KeyA' || code === 'ArrowDown' || code === 'KeyS') {
+        this.worldMapStep(-1);
+        return;
+      }
+      if (code === 'Enter' || code === 'Space') {
+        this.worldMapPlayCurrent();
+        return;
+      }
+      if (code === 'Escape') {
+        this.returnToTitle();
+        return;
+      }
+      return;
     }
     if (code === 'KeyP' || code === 'Escape') {
       if (this.phase === 'playing' || this.phase === 'paused') {
@@ -4455,7 +6663,11 @@ export class SnowBrosEngine {
         return;
       }
       if (this.phase === 'gameOver' || this.phase === 'victory') {
-        this.startGame(this.mode, this.selectedHero.id, 0);
+        if (this.mode === 'story') {
+          this.openWorldMap(this.selectedHero.id);
+        } else {
+          this.startGame(this.mode, this.selectedHero.id, 0);
+        }
         return;
       }
     }
@@ -4499,20 +6711,51 @@ export class SnowBrosEngine {
       const dt = Math.min(rawDt, 0.05);
       const elapsed = this.clock.elapsedTime;
 
+      if (this.phase === 'worldMap') {
+        this.worldMap.update(dt, elapsed);
+        this.renderer.render(this.worldMap.scene, this.worldMap.camera);
+        if (this.isSoftwareGl) {
+          this.afterDraw(tick);
+        } else {
+          this.frameId = requestAnimationFrame(tick);
+        }
+        return;
+      }
+
       for (let i = 0; i < this.waterShaderUniforms.length; i++) {
         this.waterShaderUniforms[i].uTime.value = elapsed;
+      }
+      for (let i = 0; i < this.vfxShaderUniforms.length; i++) {
+        this.vfxShaderUniforms[i].uTime.value = elapsed;
       }
 
       this.updateBackdrop(dt);
       this.updateAmbientSnow(dt);
 
       if (this.phase === 'playing') {
+        this.updateTowerClimb(dt);
         this.updatePlayer(dt);
         this.updateProjectiles(dt);
         this.updateEnemies(dt);
         this.updateBoss(dt);
         this.updateHazards(dt);
         this.updatePickups(dt);
+
+        if (this.bonusRainTimer <= 0 && !(this.boss && this.boss.hp <= 0)) {
+          if (this.levelTimeRemaining > 0) {
+            this.levelTimeRemaining = Math.max(0, this.levelTimeRemaining - dt);
+            const secLeft = Math.ceil(this.levelTimeRemaining);
+            if (secLeft !== this.levelTimerHudSec) {
+              this.levelTimerHudSec = secLeft;
+              this.emitHud();
+            }
+            if (this.levelTimeRemaining <= 0 && !this.ghost) {
+              this.spawnGhostChaser();
+            }
+          }
+        }
+        this.updateGhost(dt);
+
         if (this.bonusRainTimer > 0) {
           this.bonusRainTimer = Math.max(0, this.bonusRainTimer - dt);
           const secLeft = Math.ceil(this.bonusRainTimer);
@@ -4525,15 +6768,29 @@ export class SnowBrosEngine {
       } else if (this.phase === 'levelClear') {
         this.phaseTimer -= dt;
         if (this.phaseTimer <= 0) {
+          const clearedNumber = this.levelIndex + 1;
           const nextIdx = this.levelIndex + 1;
-          if (nextIdx >= LEVELS.length) {
+          if (this.mode === 'story') {
+            this.worldMap.markLevelCleared(clearedNumber);
+            if (nextIdx >= LEVELS.length) {
+              this.phase = 'victory';
+              this.bannerText = '¡Reino Liberado!';
+              this.emitHud();
+            } else {
+              this.phase = 'worldMap';
+              this.bannerText =
+                clearedNumber === 11 || clearedNumber === 22
+                  ? `¡Isla ${clearedNumber === 11 ? 2 : 3} desbloqueada!`
+                  : `¡Nivel ${clearedNumber + 1} desbloqueado!`;
+              this.emitHud();
+            }
+          } else if (nextIdx >= LEVELS.length) {
             this.phase = 'victory';
             this.bannerText = '¡Reino Liberado!';
             this.emitHud();
           } else {
             this.loadLevel(nextIdx);
-            const nextDef = LEVELS[nextIdx];
-            this.phase = this.mode === 'story' && nextDef.storyText ? 'storyIntro' : 'playing';
+            this.phase = 'playing';
             this.emitHud();
           }
         }
@@ -4572,6 +6829,90 @@ export class SnowBrosEngine {
       }
     };
     this.frameId = window.setTimeout(poll, 5);
+  }
+
+  private updateTowerClimb(dt: number): void {
+    const def = LEVELS[this.levelIndex];
+    if (!def?.isTowerClimb) return;
+
+    const topY = def.towerTopY ?? 28.8;
+    const baseSpeed = def.towerScrollSpeed ?? 1.2;
+    if (this.towerScrollGrace > 0) {
+      this.towerScrollGrace = Math.max(0, this.towerScrollGrace - dt);
+      if (this.towerScrollY < -0.85) {
+        this.towerScrollY = Math.min(-0.85, this.towerScrollY + 0.48 * dt);
+      }
+    } else if (this.towerScrollY < this.towerMaxScrollY) {
+      const climbRate = this.player.y >= topY - 0.35 ? Math.max(baseSpeed, 2.2) : baseSpeed;
+      this.towerScrollY = Math.min(this.towerMaxScrollY, this.towerScrollY + climbRate * dt);
+    }
+
+    if (this.towerLavaGroup) {
+      this.towerLavaGroup.position.y = this.towerScrollY;
+      if (this.towerLavaLight) {
+        const t = this.clock.elapsedTime;
+        this.towerLavaLight.position.x = THREE.MathUtils.clamp(this.player.x * 0.45, -7.2, 7.2);
+        this.towerLavaLight.intensity = 3.6 + Math.sin(t * 11.3) * 0.7 + Math.sin(t * 23.7) * 0.45;
+      }
+      this.spawnLavaEmbers(this.towerScrollY, dt);
+    }
+
+    let spawnedAny = false;
+    while (this.towerPendingSpawns.length > 0) {
+      const next = this.towerPendingSpawns[0];
+      const atTopLock = this.towerScrollY >= this.towerMaxScrollY - 0.5 || this.player.y >= topY - 1.2;
+      const viewTop = Math.max(this.towerScrollY, this.player.y) + 13.8;
+      if (!atTopLock && next.y > viewTop) break;
+      this.towerPendingSpawns.shift();
+      this.spawnEnemy(next.x, next.y, next.type, next.dir, 1.0);
+      this.spawnBurst(next.x, next.y + 0.75, 0, 10, 0x38bdf8, 3.8);
+      spawnedAny = true;
+    }
+
+    if (!this.towerSummitReached && this.player.y >= topY - 0.4) {
+      this.towerSummitReached = true;
+      this.bannerText = '¡Cima Alcanzada! ¡Derrota a los guardianes!';
+      setTimeout(() => {
+        if (!this.disposed && this.phase === 'playing') {
+          this.bannerText = null;
+          this.emitHud();
+        }
+      }, 2600);
+      spawnedAny = true;
+    }
+
+    if (def.towerPuzzleFloors && def.towerPuzzleFloors.length > 0) {
+      const activePz = def.towerPuzzleFloors.find(
+        (pz) => Math.abs(this.player.y - pz.spawnY) < 1.25 && pz.spawnY >= this.towerScrollY - 0.15
+      );
+      if (activePz) {
+        const hasHelper = this.enemies.some(
+          (e) =>
+            e.state !== 'dead' &&
+            e.type !== 'quadFire' &&
+            Math.abs(e.y - activePz.spawnY) < 1.35
+        );
+        if (!hasHelper) {
+          this.towerPuzzleTimer += dt;
+          if (this.towerPuzzleTimer >= 1.55) {
+            this.towerPuzzleTimer = 0;
+            this.spawnEnemy(activePz.x, activePz.spawnY + 0.35, activePz.type, activePz.x >= 0 ? -1 : 1, 1.0);
+            this.spawnBurst(activePz.x, activePz.spawnY + 0.85, 0, 12, 0x38bdf8, 4.2);
+            spawnedAny = true;
+          }
+        } else {
+          this.towerPuzzleTimer = 0;
+        }
+      } else {
+        this.towerPuzzleTimer = 0;
+      }
+    }
+
+    const pct = Math.round(THREE.MathUtils.clamp((this.player.y / topY) * 100, 0, 100));
+    if (spawnedAny || pct !== this.towerHudPct) {
+      this.towerHudPct = pct;
+      this.emitHud();
+    }
   }
 
   private updatePlayer(dt: number): void {
@@ -4749,6 +7090,15 @@ export class SnowBrosEngine {
       p.y = 0;
       p.vy = 0;
       p.grounded = true;
+    }
+
+    const activeLvl = LEVELS[this.levelIndex];
+    if (activeLvl?.isTowerClimb && this.towerScrollY > -0.15 && p.y <= this.towerScrollY + 0.14) {
+      this.audio.fireBreath();
+      this.spawnBurst(p.x, this.towerScrollY + 0.35, 0, 16, 0xf97316, 5.4);
+      this.spawnShockwaveRing(p.x, this.towerScrollY + 0.18, 0xf97316, 1.45);
+      this.damagePlayer();
+      return;
     }
 
     if (p.grounded) {
@@ -5043,6 +7393,13 @@ export class SnowBrosEngine {
           const dx = Math.abs(proj.x - enemy.x);
           const dy = Math.abs(proj.y - (enemy.y + 0.68));
           if (dx < hitDx && dy < hitDy) {
+            if (enemy.type === 'quadFire') {
+              // Enemigo secundario inatrapable: solo recibe daño lanzándole enemigos congelados
+              this.spawnBurst(proj.x, proj.y, 0, 7, 0xf97316, 3.6);
+              this.audio.freezeHit(1, proj.element);
+              remove = true;
+              break;
+            }
             if (enemy.specialMode === 'monkeyTornado' && enemy.freezeLevel === 0) {
               // El tornado del mono azul desvía los disparos normales mientras gira
               this.spawnWindGusts(proj.x, proj.y, 6, 4.2);
@@ -5116,6 +7473,15 @@ export class SnowBrosEngine {
     enemy.specialMode = 'none';
     enemy.specialTimer = 0;
     if (enemy.tornadoMesh) enemy.tornadoMesh.visible = false;
+    if (enemy.flameBreathGroup) enemy.flameBreathGroup.visible = false;
+    if (enemy.ninjaSlashGroup) enemy.ninjaSlashGroup.visible = false;
+    if (enemy.quadRuneGroup) enemy.quadRuneGroup.visible = false;
+    if (enemy.parachuting) {
+      enemy.parachuting = false;
+      if (enemy.parachuteMesh) enemy.parachuteMesh.visible = false;
+      enemy.mesh.rotation.z = 0;
+      this.spawnBurst(enemy.x, enemy.y + 1.4, 0, 6, 0xf8fafc, 3.0);
+    }
     // Normalmente son 4 tiros (0->1->2->3->4) para encerrar y el 5to colisiona/dispara; con Poción Azul (power=2) son 2 tiros (0->2->4) y el 3ro dispara
     const effectivePower = power >= 2 ? 2 : 1;
     if (enemy.freezeLevel < 4) {
@@ -5204,9 +7570,46 @@ export class SnowBrosEngine {
       (other) => other.state !== 'dead' && Math.abs(other.y - this.player.y) < 1.35
     );
 
+    if (!this.boss) {
+      const hasQuadAlive = this.enemies.some((e) => e.state !== 'dead' && e.type === 'quadFire');
+      const hasCatchableAlive = this.enemies.some((e) => e.state !== 'dead' && e.type !== 'quadFire');
+      if (hasQuadAlive && !hasCatchableAlive) {
+        this.quadHelperTimer += dt;
+        if (this.quadHelperTimer >= 2.6) {
+          this.quadHelperTimer = 0;
+          const side: 1 | -1 = Math.random() < 0.5 ? -1 : 1;
+          const helperType: EnemyKind = this.levelIndex >= 16 ? 'blue' : 'red';
+          this.spawnEnemy(side * 7.4, 8.8, helperType, side === -1 ? 1 : -1, 1.0);
+          this.spawnBurst(side * 7.4, 9.2, 0, 10, 0x38bdf8, 3.5);
+        }
+      } else {
+        this.quadHelperTimer = 0;
+      }
+    }
+
+    const activeDef = LEVELS[this.levelIndex];
     for (let i = this.enemies.length - 1; i >= 0; i--) {
       const e = this.enemies[i];
       if (e.state === 'dead') continue;
+      if (
+        activeDef?.isTowerClimb &&
+        e.type !== 'blueBird' &&
+        this.towerScrollY > -0.1 &&
+        e.y < this.towerScrollY - 0.15 &&
+        e.y < (activeDef.towerTopY ?? 28.8) - 0.6
+      ) {
+        e.state = 'dead';
+        if (e.flameBreathGroup) this.fxGroup.remove(e.flameBreathGroup);
+        this.disposeWaterTrail(e.id);
+        this.disposeElectricRig(e.id);
+        this.disposeWindRig(e.id);
+        this.actorsGroup.remove(e.mesh, e.shadow);
+        this.spawnBurst(e.x, this.towerScrollY + 0.25, 0, 8, 0xf97316, 3.6);
+        continue;
+      }
+      if (e.hitCooldown > 0) {
+        e.hitCooldown = Math.max(0, e.hitCooldown - dt);
+      }
 
       if (e.state === 'capturedByChain') {
         const leader = this.enemies.find((other) => other.id === e.chainLeaderId);
@@ -5275,7 +7678,18 @@ export class SnowBrosEngine {
             e.state = 'patrol';
             e.bodyVisual.scale.setScalar(1);
             e.electricRadiusScale = 1.0;
-            const spd = e.type === 'blue' ? 4.4 : e.type === 'armored' ? 3.5 : 3.0;
+            const spd =
+              e.type === 'blue' || e.type === 'monkey'
+                ? 4.4
+                : e.type === 'blueBird'
+                  ? 4.25
+                  : e.type === 'ninja'
+                    ? 3.8
+                    : e.type === 'yellowMonkey'
+                      ? 3.55
+                      : e.type === 'armored'
+                        ? 3.5
+                        : 3.0;
             if (Math.abs(e.vx) < 0.2) e.vx = e.facing * spd;
           }
           this.updateEnemyCaptureVisuals(e);
@@ -5286,39 +7700,86 @@ export class SnowBrosEngine {
       const baseSpeed =
         e.type === 'blue' || e.type === 'monkey'
           ? 4.4
-          : e.type === 'ninja'
-            ? 3.8
-            : e.type === 'armored'
-              ? 3.5
-              : 3.0;
+          : e.type === 'blueBird'
+            ? 4.25
+            : e.type === 'ninja'
+              ? 3.8
+              : e.type === 'yellowMonkey'
+                ? 3.55
+                : e.type === 'armored'
+                  ? 3.5
+                  : e.type === 'quadFire'
+                    ? 2.65
+                    : 3.0;
 
       if (e.freezeLevel > 0) {
         e.specialMode = 'none';
         e.specialTimer = 0;
         if (e.tornadoMesh) e.tornadoMesh.visible = false;
+        if (e.flameBreathGroup) e.flameBreathGroup.visible = false;
+        if (e.ninjaSlashGroup) e.ninjaSlashGroup.visible = false;
+        if (e.quadRuneGroup) e.quadRuneGroup.visible = false;
       }
 
-      if (e.freezeLevel < 3) {
-        if (Math.abs(e.vx) < 0.1) e.vx = e.facing * baseSpeed;
+      const isFlyingBird =
+        e.type === 'blueBird' &&
+        e.freezeLevel === 0 &&
+        !e.parachuting &&
+        (e.specialMode === 'birdTakeoff' || e.specialMode === 'birdSkyPass' || e.specialMode === 'birdDescend');
+
+      if (e.parachuting) {
+        // Súbdito descendiendo en paracaídas desde la parte superior del escenario de Jefe
+        e.x = THREE.MathUtils.clamp(
+          e.x + Math.sin(t * 2.6 + e.id) * 1.45 * dt,
+          -ARENA_HALF_W + ENEMY_HALF_W,
+          ARENA_HALF_W - ENEMY_HALF_W
+        );
+        e.facing = this.player.x >= e.x ? 1 : -1;
+        e.vy = -2.35;
+        e.mesh.rotation.z = Math.sin(t * 2.6 + e.id) * 0.14;
+      } else if (e.freezeLevel < 3) {
+        if (Math.abs(e.vx) < 0.1 && e.specialMode === 'none') e.vx = e.facing * baseSpeed;
 
         // ==================================================================
-        // HABILIDAD ESPECIAL 1: NINJA NEGRO — EMBESTIDA VELOZ EN SU PISO
+        // HABILIDAD ESPECIAL 1: NINJA NEGRO — DESTELLO Y CORTE VELOZ
         // ==================================================================
         if (e.type === 'ninja' && e.freezeLevel === 0) {
           if (e.specialMode === 'ninjaWindup') {
             e.specialTimer -= dt;
             e.facing = this.player.x >= e.x ? 1 : -1;
+            if (e.ninjaSlashGroup) {
+              e.ninjaSlashGroup.visible = true;
+              const cone = e.ninjaSlashGroup.getObjectByName('NinjaSlashCone');
+              const glint = e.ninjaSlashGroup.getObjectByName('NinjaGlint');
+              if (cone) cone.visible = false;
+              if (glint) {
+                glint.visible = true;
+                glint.scale.setScalar(0.9 + Math.sin(t * 45) * 0.45);
+                glint.rotation.z = t * 14;
+              }
+            }
             if (e.specialTimer <= 0) {
               e.specialMode = 'ninjaDash';
               e.specialTimer = 0.58;
               e.vx = e.facing * 13.8;
-              this.spawnBurst(e.x, e.y + 0.65, 0, 8, 0xdc2626, 4.2);
+              this.spawnBurst(e.x, e.y + 0.65, 0, 10, 0xdc2626, 4.6);
+              this.spawnShockwaveRing(e.x, e.y + 0.08, 0xef4444, 1.35);
             }
           } else if (e.specialMode === 'ninjaDash') {
             e.specialTimer -= dt;
             e.x += e.vx * dt;
-            if (Math.random() < 0.65) {
-              this.spawnBurst(e.x, e.y + 0.55, 0, 1, 0x1f2937, 2.2);
+            if (e.ninjaSlashGroup) {
+              e.ninjaSlashGroup.visible = true;
+              const cone = e.ninjaSlashGroup.getObjectByName('NinjaSlashCone');
+              const glint = e.ninjaSlashGroup.getObjectByName('NinjaGlint');
+              if (cone) {
+                cone.visible = true;
+                cone.scale.set(1.0 + Math.sin(t * 40) * 0.14, 1.0, 1.0);
+              }
+              if (glint) glint.visible = false;
+            }
+            if (Math.random() < 0.72) {
+              this.spawnBurst(e.x - e.facing * 0.35, e.y + 0.6, 0, 1, Math.random() < 0.5 ? 0xef4444 : 0x111827, 2.5);
             }
             if (e.x < -ARENA_HALF_W + ENEMY_HALF_W) {
               e.x = -ARENA_HALF_W + ENEMY_HALF_W;
@@ -5329,10 +7790,12 @@ export class SnowBrosEngine {
             }
             if (e.specialTimer <= 0) {
               e.specialMode = 'none';
+              if (e.ninjaSlashGroup) e.ninjaSlashGroup.visible = false;
               e.vx = e.facing * baseSpeed;
               e.attackCooldown = 2.0 + Math.random() * 1.4;
             }
           } else {
+            if (e.ninjaSlashGroup) e.ninjaSlashGroup.visible = false;
             const desiredVx = Math.sign(e.vx) * baseSpeed;
             e.x += desiredVx * dt;
             e.facing = desiredVx >= 0 ? 1 : -1;
@@ -5353,18 +7816,20 @@ export class SnowBrosEngine {
           }
         } else if (e.type === 'monkey' && e.freezeLevel === 0) {
           // ==================================================================
-          // HABILIDAD ESPECIAL 2: MONO AZUL — TRANSFORMACIÓN EN TORNADO MORTAL
+          // HABILIDAD ESPECIAL 2: MONO AZUL — TRANSFORMACIÓN EN TORNADO VOLUMÉTRICO AAA
           // ==================================================================
           if (e.specialMode === 'monkeyWindup') {
             e.specialTimer -= dt;
-            if (Math.random() < 0.45) {
-              this.spawnWindGusts(e.x, e.y + 0.7, 1, 2.5);
+            if (Math.random() < 0.55) {
+              this.spawnWindGusts(e.x, e.y + 0.7, 2, 2.8);
             }
             if (e.specialTimer <= 0) {
               e.specialMode = 'monkeyTornado';
               e.specialTimer = 2.6;
               if (e.tornadoMesh) e.tornadoMesh.visible = true;
-              this.spawnWindGusts(e.x, e.y + 0.85, 14, 5.2);
+              this.audio.tornadoStart();
+              this.spawnShockwaveRing(e.x, e.y + 0.08, 0x38bdf8, 1.85);
+              this.spawnWindGusts(e.x, e.y + 0.85, 16, 5.4);
             }
           } else if (e.specialMode === 'monkeyTornado') {
             e.specialTimer -= dt;
@@ -5375,9 +7840,10 @@ export class SnowBrosEngine {
             if (e.grounded && (this.player.y > e.y + 1.1 || Math.random() < 0.04)) {
               e.vy = 14.5;
               e.grounded = false;
+              this.spawnShockwaveRing(e.x, e.y + 0.08, 0xbae6fd, 1.3);
             }
-            if (Math.random() < 0.65) {
-              this.spawnWindGusts(e.x, e.y + 0.75, 2, 3.8);
+            if (Math.random() < 0.8) {
+              this.spawnWindGusts(e.x + (Math.random() - 0.5) * 0.9, e.y + 0.35 + Math.random() * 1.4, 2, 4.2);
             }
             if (e.specialTimer <= 0) {
               e.specialMode = 'none';
@@ -5397,39 +7863,313 @@ export class SnowBrosEngine {
               e.grounded = false;
             }
           }
+        } else if (e.type === 'yellowMonkey' && e.freezeLevel === 0) {
+          // ==================================================================
+          // ISLA 2: CHANGO AMARILLO — ESCUPE ALIENTO DE FUEGO A CORTO ALCANCE (4 EJES)
+          // ==================================================================
+          if (e.specialMode === 'yellowWindup') {
+            e.specialTimer -= dt;
+            e.vx = 0;
+            if (e.flameBreathGroup) e.flameBreathGroup.visible = false;
+            if (Math.random() < 0.65) {
+              this.spawnBurst(e.x + e.specialDirX * 0.4, e.y + 0.66 + e.specialDirY * 0.4, 0.05, 1, 0xf97316, 2.4);
+            }
+            if (e.specialTimer <= 0) {
+              e.specialMode = 'yellowFireBreath';
+              e.specialTimer = 0.85;
+              this.audio.fireBreath();
+              this.spawnBurst(e.x + e.specialDirX * 0.45, e.y + 0.66 + e.specialDirY * 0.45, 0.05, 8, 0xfef08a, 4.0);
+            }
+          } else if (e.specialMode === 'yellowFireBreath') {
+            e.specialTimer -= dt;
+            e.vx = 0;
+            const mouthX = e.x + e.specialDirX * 0.42;
+            const mouthY = e.y + 0.66 + e.specialDirY * 0.42;
+            const elapsedBreath = 0.85 - e.specialTimer;
+            const rampIn = Math.min(1, elapsedBreath * 7.5);
+            const rampOut = Math.min(1, Math.max(0, e.specialTimer) * 6.5);
+            const jetLenScale = Math.max(0.15, Math.min(rampIn, rampOut));
+
+            if (e.flameBreathGroup) {
+              e.flameBreathGroup.visible = true;
+              e.flameBreathGroup.position.set(mouthX, mouthY, 0.06);
+              e.flameBreathGroup.rotation.z = Math.atan2(e.specialDirY, e.specialDirX);
+              const pulseY = 0.94 + Math.sin(t * 42 + e.id) * 0.14;
+              e.flameBreathGroup.scale.set(jetLenScale, pulseY, pulseY);
+            }
+
+            if (Math.random() < 0.85) {
+              this.spawnFlameBreathEmbers(mouthX, mouthY, e.specialDirX, e.specialDirY, jetLenScale);
+            }
+
+            // Daño en el alcance del aliento de fuego (3.35 unidades en la dirección fijada)
+            const reach = 3.35 * jetLenScale;
+            const px = this.player.x;
+            const py = this.player.y + 0.65 * this.player.giantScale;
+            const relX = px - mouthX;
+            const relY = py - mouthY;
+            const along = relX * e.specialDirX + relY * e.specialDirY;
+            const perp = Math.abs(relX * -e.specialDirY + relY * e.specialDirX);
+            const coneHalfW = 0.62 + Math.max(0, along / 3.35) * 0.28;
+            if (along > -0.2 && along < reach && perp < coneHalfW) {
+              if (this.player.giantTimer > 0) {
+                if (Math.random() < 0.35) {
+                  this.spawnBurst(px, py, 0, 2, 0x2dd4bf, 3.4);
+                }
+              } else if (this.player.invincibleTimer <= 0) {
+                this.damagePlayer();
+              }
+            }
+
+            if (e.specialTimer <= 0) {
+              e.specialMode = 'none';
+              if (e.flameBreathGroup) e.flameBreathGroup.visible = false;
+              e.vx = e.facing * baseSpeed;
+              e.attackCooldown = 1.9 + Math.random() * 1.15;
+            }
+          } else {
+            if (e.flameBreathGroup) e.flameBreathGroup.visible = false;
+            const desiredVx = Math.sign(e.vx || e.facing) * baseSpeed;
+            e.x += desiredVx * dt;
+            e.facing = desiredVx >= 0 ? 1 : -1;
+            e.attackCooldown -= dt;
+            const pdx = this.player.x - e.x;
+            const pdy = this.player.y + 0.55 - (e.y + 0.66);
+            const distToPlayer = Math.hypot(pdx, pdy);
+            if (e.attackCooldown <= 0 && e.grounded && distToPlayer < 5.2) {
+              e.specialMode = 'yellowWindup';
+              e.specialTimer = 0.26;
+              e.vx = 0;
+              if (Math.abs(pdx) >= Math.abs(pdy)) {
+                e.specialDirX = pdx >= 0 ? 1 : -1;
+                e.specialDirY = 0;
+                e.facing = e.specialDirX as 1 | -1;
+              } else {
+                e.specialDirX = 0;
+                e.specialDirY = pdy >= 0 ? 1 : -1;
+                e.facing = pdx >= 0 ? 1 : -1;
+              }
+              this.spawnBurst(e.x + e.specialDirX * 0.3, e.y + 0.66 + e.specialDirY * 0.3, 0, 6, 0xfacc15, 3.2);
+            }
+          }
+        } else if (e.type === 'blueBird' && e.freezeLevel === 0) {
+          // ==================================================================
+          // ISLA 3: PÁJARO AZUL — DESPEGA AL CIELO, CRUZA L↔R SOLTANDO 1-3 HUEVOS Y ATERRIZA
+          // ==================================================================
+          if (e.specialMode === 'birdTakeoff') {
+            e.specialTimer -= dt;
+            e.vx = 0;
+            e.y += dt * 4.6;
+            e.grounded = false;
+            if (Math.random() < 0.45) {
+              this.spawnFeathers(e.x, e.y + 0.45, 1, 3.2);
+            }
+            if (e.specialTimer <= 0) {
+              e.specialMode = 'birdSkyPass';
+              const flyDir: 1 | -1 = e.x >= 0 ? -1 : 1;
+              e.facing = flyDir;
+              e.vx = flyDir * (baseSpeed * 1.42);
+              e.birdEggsRemaining = 1 + Math.floor(Math.random() * 3);
+              e.birdEggTimer = 0.45 + Math.random() * 0.28;
+              e.specialTimer = 2.4 + e.birdEggsRemaining * 0.55;
+            }
+          } else if (e.specialMode === 'birdSkyPass') {
+            e.specialTimer -= dt;
+            const desiredSkySpeed = Math.sign(e.vx || e.facing) * (baseSpeed * 1.42);
+            e.vx = desiredSkySpeed;
+            e.x += desiredSkySpeed * dt;
+            e.facing = desiredSkySpeed >= 0 ? 1 : -1;
+            const hoverTarget = e.birdSkyY + Math.sin(t * 3.4 + e.id) * 0.42;
+            e.y = THREE.MathUtils.damp(e.y, hoverTarget, 5.5, dt);
+            e.vy = 0;
+            e.grounded = false;
+
+            if (e.x < -ARENA_HALF_W + ENEMY_HALF_W) {
+              e.x = -ARENA_HALF_W + ENEMY_HALF_W;
+              e.vx = Math.abs(desiredSkySpeed);
+              e.facing = 1;
+            } else if (e.x > ARENA_HALF_W - ENEMY_HALF_W) {
+              e.x = ARENA_HALF_W - ENEMY_HALF_W;
+              e.vx = -Math.abs(desiredSkySpeed);
+              e.facing = -1;
+            }
+
+            if (e.birdEggsRemaining > 0) {
+              e.birdEggTimer -= dt;
+              if (e.birdEggTimer <= 0 && Math.abs(e.y - e.birdSkyY) < 1.9) {
+                e.birdEggsRemaining--;
+                e.birdEggTimer = 0.56 + Math.random() * 0.34;
+                this.spawnHazard(e.x, e.y - 0.18, e.vx * 0.12, -1.65, true, 'egg');
+                this.audio.eggDrop();
+                this.spawnFeathers(e.x, e.y - 0.08, 4, 2.6);
+                this.spawnBurst(e.x, e.y - 0.12, 0, 5, 0xfefce8, 2.2);
+              }
+            } else if (e.specialTimer > 0.48) {
+              e.specialTimer = 0.48;
+            }
+
+            if (e.specialTimer <= 0) {
+              e.specialMode = 'birdDescend';
+              e.specialTimer = 4.0;
+              e.vx = e.facing * (baseSpeed * 0.85);
+            }
+          } else if (e.specialMode === 'birdDescend') {
+            e.specialTimer -= dt;
+            const glideVx = Math.sign(e.vx || e.facing) * (baseSpeed * 0.85);
+            e.x += glideVx * dt;
+            e.facing = glideVx >= 0 ? 1 : -1;
+            e.vy = -4.9;
+            const prevBirdY = e.y;
+            e.y += e.vy * dt;
+
+            if (e.x < -ARENA_HALF_W + ENEMY_HALF_W) {
+              e.x = -ARENA_HALF_W + ENEMY_HALF_W;
+              e.vx = Math.abs(glideVx);
+              e.facing = 1;
+            } else if (e.x > ARENA_HALF_W - ENEMY_HALF_W) {
+              e.x = ARENA_HALF_W - ENEMY_HALF_W;
+              e.vx = -Math.abs(glideVx);
+              e.facing = -1;
+            }
+
+            let landedSurfY: number | null = null;
+            for (const plat of this.currentPlatforms) {
+              const left = plat.x - plat.width * 0.5;
+              const right = plat.x + plat.width * 0.5;
+              if (e.x + ENEMY_HALF_W * 0.6 > left && e.x - ENEMY_HALF_W * 0.6 < right) {
+                const surfY = getPlatformYAt(plat, e.x);
+                if (prevBirdY >= surfY - 0.18 && e.y <= surfY + 0.05) {
+                  landedSurfY = surfY;
+                  break;
+                }
+              }
+            }
+            if (landedSurfY === null && e.y <= 0) {
+              landedSurfY = 0;
+            }
+            if (landedSurfY !== null || e.specialTimer <= 0) {
+              if (landedSurfY !== null) e.y = landedSurfY;
+              e.vy = 0;
+              e.grounded = true;
+              e.specialMode = 'none';
+              e.vx = e.facing * baseSpeed;
+              e.attackCooldown = 1.6 + Math.random() * 1.5;
+              this.spawnFeathers(e.x, e.y + 0.45, 7, 3.2);
+              this.spawnShockwaveRing(e.x, e.y + 0.06, 0xe0f2fe, 1.0);
+            }
+          } else {
+            // Patrulla sobre plataforma antes de volver a despegar hacia el cielo
+            const desiredVx = Math.sign(e.vx || e.facing) * baseSpeed;
+            e.x += desiredVx * dt;
+            e.facing = desiredVx >= 0 ? 1 : -1;
+            if (e.grounded) {
+              e.attackCooldown -= dt;
+              if (e.attackCooldown <= 0) {
+                e.specialMode = 'birdTakeoff';
+                e.specialTimer = 0.34;
+                const ceilCap = (activeDef?.towerCeilingY ?? ARENA_CEILING_Y) - 1.4;
+                const rawSky = activeDef?.isTowerClimb
+                  ? Math.max(e.y + 4.2, this.camera ? this.camera.position.y + 3.6 : e.y + 4.2)
+                  : Math.max(e.y + 3.2, 8.85);
+                e.birdSkyY = Math.min(ceilCap, rawSky);
+                e.vx = 0;
+                e.grounded = false;
+                this.spawnFeathers(e.x, e.y + 0.55, 10, 4.4);
+                this.spawnShockwaveRing(e.x, e.y + 0.06, 0x38bdf8, 1.15);
+              }
+            }
+          }
+        } else if (e.type === 'quadFire' && e.freezeLevel === 0) {
+          // ==================================================================
+          // HABILIDAD ESPECIAL 3: DEMONIO DE 4 EJES — CARGA RÚNICA Y 4 COMETAS EN CRUZ
+          // ==================================================================
+          if (e.specialMode === 'quadWindup') {
+            e.specialTimer -= dt;
+            e.vx = 0;
+            if (e.quadRuneGroup) {
+              e.quadRuneGroup.visible = true;
+              const chargeFrac = THREE.MathUtils.clamp(e.specialTimer / 0.52, 0, 1);
+              e.quadRuneGroup.scale.setScalar(0.55 + chargeFrac * 0.9);
+              e.quadRuneGroup.rotation.z += dt * 5.0;
+            }
+            if (Math.random() < 0.65) {
+              this.spawnBurst(e.x, e.y + 0.72, 0, 2, 0xf97316, 3.4);
+            }
+            if (e.specialTimer <= 0) {
+              e.specialMode = 'none';
+              if (e.quadRuneGroup) e.quadRuneGroup.visible = false;
+              e.vx = e.facing * baseSpeed;
+              e.attackCooldown = 2.6 + Math.random() * 1.1;
+              this.spawnHazard(e.x + 0.65, e.y + 0.72, 6.8, 0, false, 'fire');
+              this.spawnHazard(e.x - 0.65, e.y + 0.72, -6.8, 0, false, 'fire');
+              this.spawnHazard(e.x, e.y + 1.25, 0, 6.8, false, 'fire');
+              this.spawnHazard(e.x, e.y + 0.25, 0, -6.8, false, 'fire');
+              this.spawnShockwaveRing(e.x, e.y + 0.1, 0xf97316, 2.0);
+              this.spawnBurst(e.x, e.y + 0.72, 0, 16, 0xfef08a, 5.2);
+            }
+          } else {
+            if (e.quadRuneGroup) e.quadRuneGroup.visible = false;
+            const desiredVx = Math.sign(e.vx || e.facing) * baseSpeed;
+            e.x += desiredVx * dt;
+            e.facing = desiredVx >= 0 ? 1 : -1;
+            e.attackCooldown -= dt;
+            if (e.attackCooldown <= 0 && e.grounded) {
+              e.specialMode = 'quadWindup';
+              e.specialTimer = 0.52;
+              e.vx = 0;
+              this.spawnBurst(e.x, e.y + 0.72, 0, 8, 0xfef08a, 3.6);
+            }
+          }
         } else {
+          if (e.flameBreathGroup) e.flameBreathGroup.visible = false;
+          if (e.ninjaSlashGroup) e.ninjaSlashGroup.visible = false;
+          if (e.quadRuneGroup) e.quadRuneGroup.visible = false;
           const desiredVx = Math.sign(e.vx) * baseSpeed * freezeFactor;
           e.x += desiredVx * dt;
           e.facing = desiredVx >= 0 ? 1 : -1;
         }
 
-        if (e.x < -ARENA_HALF_W + ENEMY_HALF_W) {
-          e.x = -ARENA_HALF_W + ENEMY_HALF_W;
-          e.vx = Math.abs(e.specialMode === 'ninjaDash' ? 13.8 : baseSpeed);
-          if (e.specialMode === 'ninjaDash') {
-            e.specialMode = 'none';
-            e.attackCooldown = 2.0;
-          }
-        } else if (e.x > ARENA_HALF_W - ENEMY_HALF_W) {
-          e.x = ARENA_HALF_W - ENEMY_HALF_W;
-          e.vx = -Math.abs(e.specialMode === 'ninjaDash' ? 13.8 : baseSpeed);
-          if (e.specialMode === 'ninjaDash') {
-            e.specialMode = 'none';
-            e.attackCooldown = 2.0;
+        if (!isFlyingBird) {
+          if (e.x < -ARENA_HALF_W + ENEMY_HALF_W) {
+            e.x = -ARENA_HALF_W + ENEMY_HALF_W;
+            e.vx = Math.abs(e.specialMode === 'ninjaDash' ? 13.8 : baseSpeed);
+            if (e.specialMode === 'ninjaDash') {
+              e.specialMode = 'none';
+              if (e.ninjaSlashGroup) e.ninjaSlashGroup.visible = false;
+              e.attackCooldown = 2.0;
+            }
+          } else if (e.x > ARENA_HALF_W - ENEMY_HALF_W) {
+            e.x = ARENA_HALF_W - ENEMY_HALF_W;
+            e.vx = -Math.abs(e.specialMode === 'ninjaDash' ? 13.8 : baseSpeed);
+            if (e.specialMode === 'ninjaDash') {
+              e.specialMode = 'none';
+              if (e.ninjaSlashGroup) e.ninjaSlashGroup.visible = false;
+              e.attackCooldown = 2.0;
+            }
           }
         }
 
         e.aiJumpCooldown -= dt;
-        if (e.grounded && e.freezeLevel === 0 && e.specialMode === 'none' && e.aiJumpCooldown <= 0) {
+        if (
+          !isFlyingBird &&
+          e.type !== 'blueBird' &&
+          e.grounded &&
+          e.freezeLevel === 0 &&
+          e.specialMode === 'none' &&
+          e.aiJumpCooldown <= 0
+        ) {
           e.aiJumpCooldown =
             e.type === 'blue' || e.type === 'monkey' ? 1.8 + Math.random() * 1.8 : 3.2 + Math.random() * 2.5;
           if (this.player.y > e.y + 1.2 || Math.random() < 0.35) {
             e.vy = 15.0;
             e.grounded = false;
+            if (e.type === 'blue') {
+              this.spawnElectricSparks(e.x, e.y + 0.25, 6, 3.8);
+            }
           }
         }
 
-        // Enemigo 'flame': lanza fuego horizontal en su piso
+        // Enemigo 'flame': lanza fuego horizontal en su piso con llamarada inicial
         if (e.type === 'flame' && e.freezeLevel === 0 && e.grounded) {
           e.attackCooldown -= dt;
           if (e.attackCooldown <= 0) {
@@ -5438,37 +8178,39 @@ export class SnowBrosEngine {
               const dir: 1 | -1 = this.player.x >= e.x ? 1 : -1;
               e.facing = dir;
               this.spawnHazard(e.x + dir * 0.65, e.y + 0.65, dir * 6.8, 0, false, 'fire');
+              this.spawnBurst(e.x + dir * 0.55, e.y + 0.65, 0, 7, 0xfef08a, 3.4);
+              this.spawnBurst(e.x + dir * 0.4, e.y + 0.72, 0, 4, 0x334155, 2.0);
             }
           }
         }
 
-        // Enemigo 'pyroDrop': lanza bolas de fuego HACIA ABAJO para emboscar pisos inferiores
+        // Enemigo 'pyroDrop': deja caer brasas y lanza bombas de magma HACIA ABAJO
         if (e.type === 'pyroDrop' && e.freezeLevel === 0) {
+          if (Math.random() < 0.14) {
+            this.spawnBurst(e.x, e.y + 0.45, 0, 1, 0xf97316, 1.4);
+          }
           e.attackCooldown -= dt;
           if (e.attackCooldown <= 0) {
             e.attackCooldown = 2.6 + Math.random() * 1.8;
             if (this.player.y < e.y + 0.5) {
               const horiz = THREE.MathUtils.clamp((this.player.x - e.x) * 0.5, -2.5, 2.5);
               this.spawnHazard(e.x, e.y + 0.2, horiz, -7.8, false, 'fire');
+              this.spawnBurst(e.x, e.y + 0.2, 0, 7, 0xfb923c, 3.2);
             }
           }
         }
       }
 
       const prevY = e.y;
-      e.vy += GRAVITY * dt;
-      e.y += e.vy * dt;
-
       let landedPlat: PlatformDef | null = null;
-      const wasGrounded = e.grounded;
-      if (e.vy <= 0) {
+      if (e.parachuting) {
+        e.y += e.vy * dt;
         for (const plat of this.currentPlatforms) {
           const left = plat.x - plat.width * 0.5;
           const right = plat.x + plat.width * 0.5;
           if (e.x + ENEMY_HALF_W * 0.6 > left && e.x - ENEMY_HALF_W * 0.6 < right) {
             const surfY = getPlatformYAt(plat, e.x);
-            const tol = wasGrounded ? 0.42 : 0.16;
-            if (prevY >= surfY - tol && e.y <= surfY + (wasGrounded ? 0.18 : 0.02)) {
+            if (prevY >= surfY - 0.22 && e.y <= surfY + 0.04) {
               e.y = surfY;
               e.vy = 0;
               e.grounded = true;
@@ -5477,32 +8219,80 @@ export class SnowBrosEngine {
             }
           }
         }
-      }
-      if (!landedPlat && e.vy !== 0) e.grounded = false;
-      if (e.y < 0) {
-        e.y = 0;
-        e.vy = 0;
-        e.grounded = true;
+        if (e.y <= 0) {
+          e.y = 0;
+          e.vy = 0;
+          e.grounded = true;
+        }
+        if (landedPlat || e.y <= 0) {
+          e.parachuting = false;
+          if (e.parachuteMesh) e.parachuteMesh.visible = false;
+          e.mesh.rotation.z = 0;
+          this.spawnBurst(e.x, e.y + 1.5, 0, 8, 0xf8fafc, 3.4);
+        }
+      } else if (!isFlyingBird) {
+        const wasGrounded = e.grounded;
+        e.vy += GRAVITY * dt;
+        e.y += e.vy * dt;
+
+        if (e.vy <= 0) {
+          for (const plat of this.currentPlatforms) {
+            const left = plat.x - plat.width * 0.5;
+            const right = plat.x + plat.width * 0.5;
+            if (e.x + ENEMY_HALF_W * 0.6 > left && e.x - ENEMY_HALF_W * 0.6 < right) {
+              const surfY = getPlatformYAt(plat, e.x);
+              const tol = wasGrounded ? 0.42 : 0.16;
+              if (prevY >= surfY - tol && e.y <= surfY + (wasGrounded ? 0.18 : 0.02)) {
+                e.y = surfY;
+                e.vy = 0;
+                e.grounded = true;
+                landedPlat = plat;
+                break;
+              }
+            }
+          }
+        }
+        if (!landedPlat && e.vy !== 0) e.grounded = false;
+        if (e.y < 0) {
+          e.y = 0;
+          e.vy = 0;
+          e.grounded = true;
+        }
+        if (!wasGrounded && e.grounded && e.freezeLevel === 0) {
+          if (e.type === 'armored') {
+            this.spawnShockwaveRing(e.x, e.y + 0.06, 0x94a3b8, 1.45);
+            this.spawnBurst(e.x, e.y + 0.15, 0, 7, 0xfbbf24, 3.6);
+          } else if (e.type === 'red') {
+            this.spawnBurst(e.x, e.y + 0.12, 0, 4, 0xfde68a, 2.2);
+          } else if (e.type === 'pyroDrop') {
+            this.spawnBurst(e.x, e.y + 0.12, 0, 6, 0xf97316, 2.8);
+          } else if (e.type === 'blue') {
+            this.spawnElectricSparks(e.x, e.y + 0.18, 5, 3.0);
+          }
+        }
       }
 
-      if (landedPlat && !landedPlat.isFloor && e.freezeLevel === 0) {
+      if (landedPlat && !landedPlat.isFloor && e.freezeLevel === 0 && !e.parachuting && !isFlyingBird) {
         const left = landedPlat.x - landedPlat.width * 0.5 + 0.35;
         const right = landedPlat.x + landedPlat.width * 0.5 - 0.35;
         const shouldDescend =
-          (!hasEnemyAtPlayerHeight && this.player.y < e.y - 0.8) ||
-          (e.specialMode === 'monkeyTornado' && this.player.y < e.y - 0.6);
+          e.type !== 'blueBird' &&
+          ((!hasEnemyAtPlayerHeight && this.player.y < e.y - 0.8) ||
+            (e.specialMode === 'monkeyTornado' && this.player.y < e.y - 0.6));
         if (!shouldDescend) {
-          if (e.x <= left && e.vx < 0 && (this.player.y >= e.y - 0.5 || Math.random() < 0.65 || e.specialMode === 'ninjaDash')) {
+          if (e.x <= left && e.vx < 0 && (this.player.y >= e.y - 0.5 || Math.random() < 0.65 || e.specialMode === 'ninjaDash' || e.type === 'blueBird')) {
             e.x = left;
             if (e.specialMode === 'ninjaDash') {
               e.specialMode = 'none';
+              if (e.ninjaSlashGroup) e.ninjaSlashGroup.visible = false;
               e.attackCooldown = 2.0;
             }
             e.vx = baseSpeed;
-          } else if (e.x >= right && e.vx > 0 && (this.player.y >= e.y - 0.5 || Math.random() < 0.65 || e.specialMode === 'ninjaDash')) {
+          } else if (e.x >= right && e.vx > 0 && (this.player.y >= e.y - 0.5 || Math.random() < 0.65 || e.specialMode === 'ninjaDash' || e.type === 'blueBird')) {
             e.x = right;
             if (e.specialMode === 'ninjaDash') {
               e.specialMode = 'none';
+              if (e.ninjaSlashGroup) e.ninjaSlashGroup.visible = false;
               e.attackCooldown = 2.0;
             }
             e.vx = -baseSpeed;
@@ -5513,10 +8303,59 @@ export class SnowBrosEngine {
       let shakeX = 0;
       if (e.freezeLevel === 4 && e.thawTimer < 2.2) {
         shakeX = Math.sin(e.thawTimer * 38) * 0.08;
-      } else if (e.specialMode === 'monkeyWindup') {
+      } else if (
+        e.specialMode === 'monkeyWindup' ||
+        e.specialMode === 'quadWindup' ||
+        e.specialMode === 'yellowWindup'
+      ) {
         shakeX = Math.sin(t * 50) * 0.09;
       }
       e.mesh.position.set(e.x + shakeX, e.y, 0);
+      if (!e.parachuting) {
+        e.mesh.rotation.z = 0;
+      }
+
+      if (e.type === 'quadFire') {
+        const qRing = e.bodyVisual.getObjectByName('QuadRing');
+        if (qRing) {
+          qRing.rotation.z += dt * (e.specialMode === 'quadWindup' ? 14 : e.hp === 1 ? 6.5 : 2.8);
+        }
+        for (let pIdx = 0; pIdx < e.hpPips.length; pIdx++) {
+          const pip = e.hpPips[pIdx];
+          if (pip.visible) {
+            pip.rotation.y += dt * 4.5;
+            pip.position.y = 1.82 + Math.sin(t * 5 + pIdx * 1.5) * 0.06;
+          }
+        }
+      }
+
+      if (e.freezeLevel < 4) {
+        const wingL = e.bodyVisual.getObjectByName('WingL');
+        const wingR = e.bodyVisual.getObjectByName('WingR');
+        if (wingL && wingR) {
+          const wingRate = e.type === 'blueBird' ? (isFlyingBird ? 22 : 10) : 11;
+          const wingAmp = e.type === 'blueBird' && isFlyingBird ? 0.72 : 0.45;
+          const flap = Math.sin(t * wingRate + e.id) * wingAmp * freezeFactor;
+          wingL.rotation.z = 0.25 + flap;
+          wingR.rotation.z = -0.25 - flap;
+        }
+        const tail = e.bodyVisual.getObjectByName('Tail');
+        if (tail) {
+          tail.rotation.z = Math.sin(t * 7 + e.id) * 0.24 * freezeFactor;
+        }
+        const windRing = e.bodyVisual.getObjectByName('WindRing');
+        if (windRing) {
+          windRing.rotation.z += dt * (e.specialMode === 'yellowWindup' || e.specialMode === 'yellowFireBreath' ? 14 : 3.2) * freezeFactor;
+        }
+        const flameCrest = e.bodyVisual.getObjectByName('FlameCrest');
+        if (flameCrest) {
+          flameCrest.scale.y = 1.0 + Math.sin(t * 14 + e.id) * 0.14;
+        }
+        const scarfTail = e.bodyVisual.getObjectByName('ScarfTail');
+        if (scarfTail) {
+          scarfTail.rotation.x = Math.sin(t * 12 + e.id) * 0.22;
+        }
+      }
 
       if (e.captureElement === 'electric' && e.freezeLevel > 0) {
         this.updateElectricRig(e, dt, false, null);
@@ -5528,12 +8367,25 @@ export class SnowBrosEngine {
       }
 
       if (e.specialMode === 'monkeyTornado' && e.freezeLevel === 0) {
-        e.mesh.rotation.y += dt * 24;
+        e.mesh.rotation.y += dt * 22;
         if (e.tornadoMesh) {
           e.tornadoMesh.visible = true;
-          e.tornadoMesh.rotation.y -= dt * 30;
-          const pulse = 0.94 + Math.sin(t * 28) * 0.1;
-          e.tornadoMesh.scale.set(pulse, 1.0, pulse);
+          const outer = e.tornadoMesh.getObjectByName('TornadoOuter');
+          const inner = e.tornadoMesh.getObjectByName('TornadoInner');
+          const rib1 = e.tornadoMesh.getObjectByName('TornadoRibbon1');
+          const rib2 = e.tornadoMesh.getObjectByName('TornadoRibbon2');
+          const dust = e.tornadoMesh.getObjectByName('TornadoDustRing');
+          if (outer) outer.rotation.y -= dt * 14;
+          if (inner) inner.rotation.y += dt * 22;
+          if (rib1) rib1.rotation.y -= dt * 28;
+          if (rib2) rib2.rotation.y -= dt * 34;
+          if (dust) {
+            dust.rotation.z += dt * 18;
+            const dScale = 0.92 + Math.sin(t * 24) * 0.16;
+            dust.scale.setScalar(dScale);
+          }
+          const pulse = 0.94 + Math.sin(t * 26) * 0.08;
+          e.tornadoMesh.scale.set(pulse, 1.02 + Math.cos(t * 18) * 0.05, pulse);
         }
       } else if (e.freezeLevel < 4) {
         if (e.tornadoMesh) e.tornadoMesh.visible = false;
@@ -5567,6 +8419,18 @@ export class SnowBrosEngine {
       const hitH = (e.specialMode === 'monkeyTornado' ? 1.25 : 0.95) + (isGiant ? 0.78 : 0);
       if (dx < hitW && dy < hitH) {
         if (isGiant) {
+          if (e.type === 'quadFire') {
+            // Al enemigo secundario de 2 vidas solo se le daña lanzándole un enemigo congelado
+            const pushDir: 1 | -1 = e.x >= this.player.x ? 1 : -1;
+            e.vx = pushDir * 5.2;
+            e.vy = Math.max(e.vy, 5.5);
+            e.grounded = false;
+            if (e.hitCooldown <= 0) {
+              e.hitCooldown = 0.35;
+              this.spawnBurst(e.x, e.y + 0.75, 0, 10, 0xf97316, 4.4);
+            }
+            continue;
+          }
           // Poción Verde Aqua: al ser Gigante derrota a cualquier enemigo al tocarlo (excepto jefes)
           if (e.state === 'patrol' || e.state === 'frozen') {
             this.addScore(600);
@@ -5587,6 +8451,9 @@ export class SnowBrosEngine {
     e.specialMode = 'none';
     e.specialTimer = 0;
     if (e.tornadoMesh) e.tornadoMesh.visible = false;
+    if (e.flameBreathGroup) e.flameBreathGroup.visible = false;
+    if (e.ninjaSlashGroup) e.ninjaSlashGroup.visible = false;
+    if (e.quadRuneGroup) e.quadRuneGroup.visible = false;
     e.rollBounces = 0;
     e.rollAge = 0;
     e.comboKills = 0;
@@ -6412,14 +9279,16 @@ export class SnowBrosEngine {
         this.spawnWindGusts(e.x, e.y + SNOWBALL_RADIUS, 10, 4.8);
       }
 
-      if (e.y > ARENA_CEILING_Y - SNOWBALL_RADIUS) {
-        e.y = ARENA_CEILING_Y - SNOWBALL_RADIUS;
+      const lvlCeilingY = LEVELS[this.levelIndex]?.towerCeilingY ?? ARENA_CEILING_Y;
+      const lvlMinFloorY = LEVELS[this.levelIndex]?.isTowerClimb ? Math.max(0, this.towerScrollY + 0.15) : 0;
+      if (e.y > lvlCeilingY - SNOWBALL_RADIUS) {
+        e.y = lvlCeilingY - SNOWBALL_RADIUS;
         e.vy = -Math.abs(e.vy);
         e.vx += (Math.random() - 0.5) * 6.5;
         e.rollBounces++;
         this.spawnWindGusts(e.x, e.y + SNOWBALL_RADIUS, 10, 4.8);
-      } else if (e.y < 0) {
-        e.y = 0;
+      } else if (e.y < lvlMinFloorY) {
+        e.y = lvlMinFloorY;
         e.vy = Math.abs(e.vy);
         e.vx += (Math.random() - 0.5) * 6.5;
         e.rollBounces++;
@@ -6678,6 +9547,29 @@ export class SnowBrosEngine {
       }
       const distSq = (other.x - e.x) ** 2 + (other.y - e.y) ** 2;
       if (distSq < hitRadius ** 2) {
+        if (other.type === 'quadFire') {
+          const canHit = other.lastHitRollId !== e.id ? other.hitCooldown <= 0.12 : other.hitCooldown <= 0;
+          if (canHit) {
+            other.hp -= 1;
+            other.hitCooldown = 0.75;
+            other.lastHitRollId = e.id;
+            other.vy = 7.2;
+            other.grounded = false;
+            if (other.hpPips[other.hp]) {
+              other.hpPips[other.hp].visible = false;
+            }
+            this.audio.bossHit();
+            this.shakeIntensity = Math.max(this.shakeIntensity, 0.24);
+            this.spawnBurst(other.x, other.y + 0.85, 0, 18, 0xf97316, 6.2);
+            if (other.hp <= 0) {
+              this.addScore(2500);
+              this.killEnemy(other, e.launchId ?? undefined);
+            } else {
+              this.addScore(1000);
+            }
+          }
+          continue;
+        }
         if (other.freezeLevel === 4 && other.state === 'frozen') {
           this.launchCapturedSphere(other, e.vx >= 0 ? 1 : -1, e.launchId ?? undefined);
         } else if (other.state !== 'rolling') {
@@ -6693,6 +9585,9 @@ export class SnowBrosEngine {
             other.state = 'capturedByChain';
             other.specialMode = 'none';
             if (other.tornadoMesh) other.tornadoMesh.visible = false;
+            if (other.flameBreathGroup) other.flameBreathGroup.visible = false;
+            if (other.ninjaSlashGroup) other.ninjaSlashGroup.visible = false;
+            if (other.quadRuneGroup) other.quadRuneGroup.visible = false;
             other.chainLeaderId = e.id;
             other.chainOffsetAngle = e.comboKills * 1.85;
             other.freezeLevel = 4;
@@ -6704,6 +9599,9 @@ export class SnowBrosEngine {
             other.state = 'draggedByWater';
             other.specialMode = 'none';
             if (other.tornadoMesh) other.tornadoMesh.visible = false;
+            if (other.flameBreathGroup) other.flameBreathGroup.visible = false;
+            if (other.ninjaSlashGroup) other.ninjaSlashGroup.visible = false;
+            if (other.quadRuneGroup) other.quadRuneGroup.visible = false;
             other.chainLeaderId = e.id;
             other.chainOffsetAngle = e.comboKills * 3;
             other.freezeLevel = 4;
@@ -6715,6 +9613,9 @@ export class SnowBrosEngine {
             other.state = 'capturedByChain';
             other.specialMode = 'none';
             if (other.tornadoMesh) other.tornadoMesh.visible = false;
+            if (other.flameBreathGroup) other.flameBreathGroup.visible = false;
+            if (other.ninjaSlashGroup) other.ninjaSlashGroup.visible = false;
+            if (other.quadRuneGroup) other.quadRuneGroup.visible = false;
             other.chainLeaderId = e.id;
             other.chainOffsetAngle = e.comboKills * 2.1;
             other.freezeLevel = 4;
@@ -6793,6 +9694,12 @@ export class SnowBrosEngine {
     enemy.state = 'dead';
     enemy.specialMode = 'none';
     if (enemy.tornadoMesh) enemy.tornadoMesh.visible = false;
+    if (enemy.flameBreathGroup) {
+      enemy.flameBreathGroup.visible = false;
+      this.fxGroup.remove(enemy.flameBreathGroup);
+    }
+    if (enemy.ninjaSlashGroup) enemy.ninjaSlashGroup.visible = false;
+    if (enemy.quadRuneGroup) enemy.quadRuneGroup.visible = false;
     if (killerLaunchId !== undefined) {
       this.launchKillCounts.set(killerLaunchId, (this.launchKillCounts.get(killerLaunchId) ?? 0) + 1);
     } else if (!this.boss) {
@@ -6857,6 +9764,12 @@ export class SnowBrosEngine {
       b.mesh.position.set(b.x, b.y + 0.74 + Math.abs(jolt), 0);
       b.mesh.rotation.z = THREE.MathUtils.damp(b.mesh.rotation.z, b.defeatRollSign * 1.48, 8, dt) + jolt * 0.4;
       b.mesh.scale.set(squash, 1 / squash, squash);
+      const wingLDef = b.mesh.getObjectByName('BossWingL');
+      const wingRDef = b.mesh.getObjectByName('BossWingR');
+      const haloDef = b.mesh.getObjectByName('BossHalo');
+      if (wingLDef) wingLDef.rotation.y = THREE.MathUtils.damp(wingLDef.rotation.y, -0.45, 6, dt);
+      if (wingRDef) wingRDef.rotation.y = THREE.MathUtils.damp(wingRDef.rotation.y, 0.45, 6, dt);
+      if (haloDef) haloDef.rotation.z += dt * 0.4;
 
       const gY = this.findSurfaceBelow(b.x, b.y);
       b.shadow.position.set(b.x, gY + 0.03, 0);
@@ -6930,8 +9843,9 @@ export class SnowBrosEngine {
             : b.kind === 'storm'
               ? Math.random() < 0.55 ? 'blue' : 'flame'
               : 'red';
-        this.spawnEnemy(side * 8.2, 6.5, spawnType, side === -1 ? 1 : -1, 1.05);
-        this.spawnBurst(side * 8.2, 7.1, 0, 8, 0x38bdf8, 3.0);
+        const dropX = THREE.MathUtils.clamp(side * (3.5 + Math.random() * 5.0), -8.4, 8.4);
+        this.spawnEnemy(dropX, 11.4, spawnType, side === -1 ? 1 : -1, 1.05, true);
+        this.spawnBurst(dropX, 11.6, 0, 8, 0x38bdf8, 3.0);
       }
     }
 
@@ -6967,6 +9881,31 @@ export class SnowBrosEngine {
     const targetRotY = b.facing === 1 ? Math.PI * 0.3 : -Math.PI * 0.3;
     b.mesh.rotation.y = THREE.MathUtils.damp(b.mesh.rotation.y, targetRotY, 10, dt);
 
+    const tBoss = this.clock.elapsedTime;
+    const wingL = b.mesh.getObjectByName('BossWingL');
+    const wingR = b.mesh.getObjectByName('BossWingR');
+    const halo = b.mesh.getObjectByName('BossHalo');
+    const core = b.mesh.getObjectByName('BossCore');
+    const armL = b.mesh.getObjectByName('BossArmL');
+    const armR = b.mesh.getObjectByName('BossArmR');
+    const head = b.mesh.getObjectByName('BossHead');
+    const flap = Math.sin(tBoss * 7.5) * 0.38;
+    if (wingL) wingL.rotation.y = -0.25 + flap;
+    if (wingR) wingR.rotation.y = 0.25 - flap;
+    if (halo) {
+      halo.rotation.z += dt * 2.2;
+      halo.rotation.x = Math.sin(tBoss * 2.5) * 0.16;
+    }
+    if (core) {
+      core.rotation.y += dt * 3.0;
+      core.rotation.z += dt * 1.4;
+      core.scale.setScalar(1.0 + Math.sin(tBoss * 9) * 0.12);
+    }
+    const armSwing = Math.sin(tBoss * 5.2) * 0.32;
+    if (armL) armL.rotation.x = armSwing;
+    if (armR) armR.rotation.x = -armSwing;
+    if (head) head.position.y = 2.74 + Math.sin(tBoss * 4.2) * 0.045;
+
     const gY = this.findSurfaceBelow(b.x, b.y);
     b.shadow.position.set(b.x, gY + 0.03, 0);
 
@@ -6990,6 +9929,7 @@ export class SnowBrosEngine {
     this.spawnBurst(b.x, b.y + 1.4, 0, 22, 0xfef08a, 6.0);
 
     if (b.hp <= 0) {
+      this.clearGhost();
       this.addScore(5000);
       this.spawnBurst(b.x, b.y + 1.5, 0, 36, 0x38bdf8, 7.6);
       b.defeatedTimer = 33.0;
@@ -7019,9 +9959,43 @@ export class SnowBrosEngine {
     this.emitHud();
   }
 
-  private spawnHazard(x: number, y: number, vx: number, vy: number, gravity: boolean, style: 'fire' | 'ice'): void {
-    const mat = style === 'fire' ? this.hazardFireMat : this.hazardIceMat;
-    const mesh = new THREE.Mesh(this.hazardGeo, mat);
+  private spawnHazard(
+    x: number,
+    y: number,
+    vx: number,
+    vy: number,
+    gravity: boolean,
+    style: 'fire' | 'ice' | 'egg'
+  ): void {
+    let mesh: THREE.Object3D;
+    if (style === 'fire') {
+      const grp = new THREE.Group();
+      const head = new THREE.Mesh(this.hazardGeo, this.fireHazardShaderMat);
+      head.scale.setScalar(0.92);
+      const core = new THREE.Mesh(this.hazardFireCoreGeo, this.hazardFireCoreMat);
+      core.scale.setScalar(1.08);
+      const tail = new THREE.Mesh(this.hazardFireTailGeo, this.hazardFireTailMat);
+      tail.name = 'FireTail';
+      grp.add(head, core, tail);
+      grp.rotation.z = Math.atan2(vy, vx);
+      mesh = grp;
+    } else if (style === 'egg') {
+      const grp = new THREE.Group();
+      const shell = new THREE.Mesh(this.hazardEggShellGeo, this.hazardEggShellMat);
+      shell.scale.set(1.02, 1.06, 1.02);
+      shell.castShadow = true;
+      grp.add(shell);
+      mesh = grp;
+    } else {
+      const grp = new THREE.Group();
+      const lance = new THREE.Mesh(this.hazardIceLanceGeo, this.hazardIceMat);
+      lance.scale.setScalar(1.12);
+      const core = new THREE.Mesh(this.hazardIceCoreGeo, this.hazardIceCoreMat);
+      core.scale.set(1.5, 0.72, 0.72);
+      grp.add(lance, core);
+      grp.rotation.z = Math.atan2(vy, vx);
+      mesh = grp;
+    }
     mesh.position.set(x, y, 0);
     this.fxGroup.add(mesh);
     this.hazards.push({
@@ -7030,19 +10004,26 @@ export class SnowBrosEngine {
       vx,
       vy,
       gravity,
+      style,
       age: 0,
-      maxAge: 3.4,
+      maxAge: style === 'egg' ? 4.2 : 3.4,
       mesh,
     });
   }
 
   private updateHazards(dt: number): void {
+    const floorLimit = LEVELS[this.levelIndex]?.isTowerClimb ? Math.max(0.22, this.towerScrollY + 0.12) : 0.22;
     for (let i = this.hazards.length - 1; i >= 0; i--) {
       const h = this.hazards[i];
       h.age += dt;
+      let crackedEgg = false;
       if (h.gravity) {
         h.vy += GRAVITY * 0.65 * dt;
-        if (h.y <= 0.25 && h.vy < 0) {
+        if (h.style === 'egg') {
+          if (h.y <= floorLimit && h.vy < 0) {
+            crackedEgg = true;
+          }
+        } else if (h.y <= 0.25 && h.vy < 0) {
           h.y = 0.25;
           h.vy = 9.0;
         }
@@ -7050,9 +10031,43 @@ export class SnowBrosEngine {
       h.x += h.vx * dt;
       h.y += h.vy * dt;
       h.mesh.position.set(h.x, h.y, 0);
-      h.mesh.rotation.z += dt * 8;
+      if (h.style === 'egg') {
+        h.mesh.rotation.z = Math.sin(h.age * 9) * 0.16;
+        h.mesh.rotation.y += dt * 4.5;
+        if (Math.random() < 0.32) {
+          this.spawnBurst(h.x + (Math.random() - 0.5) * 0.18, h.y + 0.28, 0, 1, 0xe0f2fe, 1.3);
+        }
+      } else if (h.style === 'fire') {
+        h.mesh.rotation.z = Math.atan2(h.vy, h.vx);
+        const tail = h.mesh.getObjectByName('FireTail');
+        if (tail) {
+          tail.rotation.x += dt * 16;
+          const flick = 0.88 + Math.sin(h.age * 36 + i) * 0.22;
+          tail.scale.set(flick, 1.0, 1.0);
+        }
+        if (Math.random() < 0.45) {
+          this.spawnBurst(h.x - Math.cos(h.mesh.rotation.z) * 0.28, h.y - Math.sin(h.mesh.rotation.z) * 0.28, 0, 1, Math.random() < 0.65 ? 0xf97316 : 0x334155, 2.0);
+        }
+      } else {
+        h.mesh.rotation.z = Math.atan2(h.vy, h.vx);
+        h.mesh.rotation.x += dt * 12;
+        if (Math.random() < 0.35) {
+          this.spawnBurst(h.x, h.y, 0, 1, 0xbae6fd, 1.8);
+        }
+      }
 
-      let remove = h.age >= h.maxAge || Math.abs(h.x) > ARENA_HALF_W || h.y < -0.5;
+      const hazardCeilingY = (LEVELS[this.levelIndex]?.towerCeilingY ?? ARENA_CEILING_Y) + 2.0;
+      const hazardFloorOutY = LEVELS[this.levelIndex]?.isTowerClimb ? this.towerScrollY - 0.6 : -0.5;
+      let remove =
+        crackedEgg ||
+        h.age >= h.maxAge ||
+        Math.abs(h.x) > ARENA_HALF_W ||
+        h.y < hazardFloorOutY ||
+        h.y > hazardCeilingY;
+      if (crackedEgg) {
+        this.audio.eggCrack();
+        this.spawnEggBreakVfx(h.x, Math.max(0.18, h.y));
+      }
       if (!remove) {
         const dx = Math.abs(h.x - this.player.x);
         const dy = Math.abs(h.y - (this.player.y + 0.65 * this.player.giantScale));
@@ -7062,6 +10077,10 @@ export class SnowBrosEngine {
             remove = true;
           }
         } else if (this.player.invincibleTimer <= 0 && dx < 0.62 && dy < 0.72) {
+          if (h.style === 'egg') {
+            this.audio.eggCrack();
+            this.spawnEggBreakVfx(h.x, h.y);
+          }
           this.damagePlayer();
           remove = true;
         }
@@ -7069,6 +10088,96 @@ export class SnowBrosEngine {
       if (remove) {
         this.fxGroup.remove(h.mesh);
         this.hazards.splice(i, 1);
+      }
+    }
+  }
+
+  private clearGhost(): void {
+    if (this.ghost) {
+      this.actorsGroup.remove(this.ghost.mesh);
+      this.ghost = null;
+    }
+  }
+
+  private spawnGhostChaser(): void {
+    this.clearGhost();
+    const built = this.buildGhostModel();
+    const spawnX = this.player.x >= 0 ? -9.8 : 9.8;
+    const spawnY = this.player.y + 7.2;
+    built.group.position.set(spawnX, spawnY, 0);
+    this.actorsGroup.add(built.group);
+    this.ghost = {
+      x: spawnX,
+      y: spawnY,
+      vx: 0,
+      vy: 0,
+      age: 0,
+      mesh: built.group,
+      light: built.light,
+    };
+    this.audio.ghostSpawn();
+    this.spawnBurst(spawnX, spawnY + 1.0, 0, 22, 0xa855f7, 5.8);
+    this.bannerText = '¡TIEMPO AGOTADO! ¡Huye del Fantasma!';
+    this.emitHud();
+    setTimeout(() => {
+      if (!this.disposed && this.phase === 'playing') {
+        this.bannerText = null;
+        this.emitHud();
+      }
+    }, 3000);
+  }
+
+  private updateGhost(dt: number): void {
+    const g = this.ghost;
+    if (!g) return;
+    g.age += dt;
+    const tx = this.player.x;
+    const ty = this.player.y + 0.65;
+    const dx = tx - g.x;
+    const dy = ty - g.y;
+    const dist = Math.max(0.001, Math.hypot(dx, dy));
+    const speed = Math.min(4.65, 3.15 + g.age * 0.035);
+    g.vx = THREE.MathUtils.damp(g.vx, (dx / dist) * speed, 5.0, dt);
+    g.vy = THREE.MathUtils.damp(g.vy, (dy / dist) * speed, 5.0, dt);
+    g.x += g.vx * dt;
+    g.y += g.vy * dt;
+
+    const bob = Math.sin(g.age * 4.4) * 0.18;
+    g.mesh.position.set(g.x, g.y + bob, Math.sin(g.age * 2.2) * 0.25);
+    const targetRotY = g.vx >= 0 ? Math.PI * 0.36 : -Math.PI * 0.36;
+    g.mesh.rotation.y = THREE.MathUtils.damp(g.mesh.rotation.y, targetRotY, 10, dt);
+    g.mesh.rotation.z = THREE.MathUtils.clamp(-g.vx * 0.045, -0.25, 0.25);
+
+    const halo = g.mesh.getObjectByName('GhostHalo');
+    if (halo) halo.rotation.z += dt * 3.5;
+    for (let w = 0; w < 3; w++) {
+      const wisp = g.mesh.getObjectByName(`GhostWisp${w}`);
+      if (wisp) {
+        const ang = g.age * 4.2 + (w / 3) * Math.PI * 2;
+        wisp.position.set(Math.cos(ang) * 0.95, 0.95 + Math.sin(g.age * 5 + w) * 0.18, Math.sin(ang) * 0.95);
+      }
+    }
+    const armL = g.mesh.getObjectByName('ArmL');
+    const armR = g.mesh.getObjectByName('ArmR');
+    if (armL) armL.rotation.x = Math.PI * 0.42 + Math.sin(g.age * 6) * 0.22;
+    if (armR) armR.rotation.x = Math.PI * 0.42 - Math.sin(g.age * 6) * 0.22;
+    g.light.intensity = 3.2 + Math.sin(g.age * 8) * 0.9;
+
+    if (Math.random() < 0.38) {
+      this.spawnBurst(g.x, g.y + 0.85, 0, 1, Math.random() < 0.5 ? 0xa855f7 : 0x22d3ee, 2.2);
+    }
+
+    if (this.player.invincibleTimer <= 0) {
+      const hitDx = Math.abs(this.player.x - g.x);
+      const hitDy = Math.abs(this.player.y + 0.65 * this.player.giantScale - (g.y + 0.85));
+      if (hitDx < 0.78 && hitDy < 0.92) {
+        this.damagePlayer();
+        if (this.lives > 0 && this.ghost) {
+          this.ghost.x = this.player.x >= 0 ? -9.5 : 9.5;
+          this.ghost.y = this.player.y + 6.5;
+          this.ghost.vx = 0;
+          this.ghost.vy = 0;
+        }
       }
     }
   }
@@ -7272,7 +10381,8 @@ export class SnowBrosEngine {
         continue;
       }
 
-      if (item.kind !== 'bill' && item.age > 11) {
+      const towerOut = LEVELS[this.levelIndex]?.isTowerClimb && item.y < this.towerScrollY - 0.2;
+      if (towerOut || (item.kind !== 'bill' && item.age > 11)) {
         this.fxGroup.remove(item.mesh);
         this.pickups.splice(i, 1);
       }
@@ -7299,23 +10409,50 @@ export class SnowBrosEngine {
       this.phase = 'gameOver';
       this.bannerText = 'Fin de la Partida';
     } else {
-      this.player.x = 0;
-      this.player.y = 0;
+      const def = LEVELS[this.levelIndex];
+      if (def?.isTowerClimb && this.towerScrollY > -0.35) {
+        const minY = Math.max(0.5, this.towerScrollY + 1.8);
+        const maxY = Math.max(this.towerScrollY + 9.0, this.player.y + 4.5);
+        const candidates = this.currentPlatforms.filter((pl) => pl.y >= minY && pl.y <= maxY);
+        const targetY = Math.max(this.player.y, this.towerScrollY + 3.0);
+        const safePlat =
+          candidates.length > 0
+            ? candidates.reduce((best, cur) =>
+                Math.abs(cur.y - targetY) < Math.abs(best.y - targetY) ? cur : best
+              )
+            : this.currentPlatforms[this.currentPlatforms.length - 1];
+        this.player.x = safePlat ? safePlat.x : 0;
+        this.player.y = safePlat ? getPlatformYAt(safePlat, this.player.x) : this.towerScrollY + 2.4;
+        this.towerScrollGrace = 2.2;
+      } else {
+        this.player.x = 0;
+        this.player.y = 0;
+      }
       this.player.vx = 0;
       this.player.vy = 0;
+      this.player.grounded = true;
       this.player.flipAngle = 0;
       this.player.isFlipping = false;
-      this.player.invincibleTimer = 2.5;
+      this.player.invincibleTimer = 2.8;
     }
     this.emitHud();
   }
 
   private checkLevelClear(): void {
+    const def = LEVELS[this.levelIndex];
     const bossActive = Boolean(this.boss && (this.boss.hp > 0 || this.boss.defeatedTimer > 0));
     const enemiesAlive = this.enemies.some((e) => e.state !== 'dead');
     if (bossActive || enemiesAlive) return;
 
-    // Una vez acabados todos los enemigos del nivel, termina la transformación Gigante
+    if (def?.isTowerClimb) {
+      const topY = def.towerTopY ?? 28.8;
+      if (!this.towerSummitReached || this.player.y < topY - 0.5 || this.towerPendingSpawns.length > 0) {
+        return;
+      }
+    }
+
+    // Una vez acabados todos los enemigos del nivel, desaparece el fantasma y termina la transformación Gigante
+    this.clearGhost();
     if (this.player.giantTimer > 0) {
       this.player.giantTimer = 0;
       this.giantHudSec = 0;
@@ -7328,6 +10465,7 @@ export class SnowBrosEngine {
       !this.bonusRainTriggered &&
       this.bonusRainTimer <= 0 &&
       !this.boss &&
+      !def?.isTowerClimb &&
       this.levelTotalInitialEnemies >= 2 &&
       !this.singleThrowBroken;
 
@@ -7460,6 +10598,170 @@ export class SnowBrosEngine {
     }
   }
 
+  private spawnFeathers(x: number, y: number, count: number, speed: number): void {
+    for (let i = 0; i < count; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const spd = (0.4 + Math.random() * 0.7) * speed;
+      const mat = i % 2 === 0 ? this.featherBlueMat : this.featherWhiteMat;
+      const mesh = new THREE.Mesh(this.featherGeo, mat);
+      mesh.position.set(x, y, (Math.random() - 0.5) * 0.35);
+      this.fxGroup.add(mesh);
+      this.particles.push({
+        x,
+        y,
+        z: mesh.position.z,
+        vx: Math.cos(ang) * spd,
+        vy: Math.abs(Math.sin(ang)) * spd + 1.6,
+        vz: (Math.random() - 0.5) * spd * 0.55,
+        age: 0,
+        maxAge: 0.45 + Math.random() * 0.3,
+        scale: 0.85 + Math.random() * 0.55,
+        gravityScale: 0.28,
+        rotSpeedX: (Math.random() - 0.5) * 14,
+        rotSpeedY: (Math.random() - 0.5) * 14,
+        rotSpeedZ: (Math.random() - 0.5) * 16,
+        mesh,
+      });
+    }
+  }
+
+  private spawnShockwaveRing(x: number, y: number, colorHex: number, maxScale: number): void {
+    const mat =
+      colorHex === 0x38bdf8 || colorHex === 0xbae6fd
+        ? this.tornadoDustRingMat
+        : colorHex === 0xf97316
+          ? this.quadBeamMat
+          : colorHex === 0xef4444
+            ? this.ninjaSlashMat
+            : this.windWhiteMat;
+    const mesh = new THREE.Mesh(this.shockRingGeo, mat);
+    mesh.position.set(x, y, 0);
+    this.fxGroup.add(mesh);
+    this.particles.push({
+      x,
+      y,
+      z: 0,
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      age: 0,
+      maxAge: 0.32,
+      scale: maxScale,
+      gravityScale: 0,
+      rotSpeedX: 0,
+      rotSpeedY: 0,
+      rotSpeedZ: 0,
+      growRate: maxScale * 2.4,
+      mesh,
+    });
+  }
+
+  private spawnLavaEmbers(lavaY: number, dt: number): void {
+    if (Math.random() > Math.min(0.9, dt * 36)) return;
+    const count = Math.random() < 0.35 ? 2 : 1;
+    for (let i = 0; i < count; i++) {
+      const sx = (Math.random() - 0.5) * 20.4;
+      const sz = (Math.random() - 0.5) * 3.4;
+      const sy = lavaY + 0.1 + Math.random() * 0.25;
+      const mat =
+        Math.random() < 0.45
+          ? this.hazardFireCoreMat
+          : Math.random() < 0.72
+            ? this.hazardFireTailMat
+            : this.sparkGoldMat;
+      const mesh = new THREE.Mesh(this.dropletGeo, mat);
+      mesh.position.set(sx, sy, sz);
+      this.fxGroup.add(mesh);
+      this.particles.push({
+        x: sx,
+        y: sy,
+        z: sz,
+        vx: (Math.random() - 0.5) * 1.4,
+        vy: 1.8 + Math.random() * 2.6,
+        vz: (Math.random() - 0.5) * 0.8,
+        age: 0,
+        maxAge: 0.42 + Math.random() * 0.38,
+        scale: 0.55 + Math.random() * 0.65,
+        gravityScale: -0.08,
+        mesh,
+      });
+    }
+  }
+
+  private spawnFlameBreathEmbers(mouthX: number, mouthY: number, dirX: number, dirY: number, reachScale: number): void {
+    const dist = (0.3 + Math.random() * 2.4) * reachScale;
+    const spread = (Math.random() - 0.5) * (0.28 + dist * 0.24);
+    const sx = mouthX + dirX * dist + -dirY * spread;
+    const sy = mouthY + dirY * dist + dirX * spread;
+    const isHot = Math.random() < 0.72;
+    const mesh = new THREE.Mesh(
+      this.dropletGeo,
+      isHot ? (Math.random() < 0.5 ? this.hazardFireCoreMat : this.hazardFireTailMat) : this.sparkGoldMat
+    );
+    mesh.position.set(sx, sy, (Math.random() - 0.5) * 0.3);
+    this.fxGroup.add(mesh);
+    this.particles.push({
+      x: sx,
+      y: sy,
+      z: mesh.position.z,
+      vx: dirX * (4.5 + Math.random() * 3.5) + (Math.random() - 0.5) * 1.4,
+      vy: dirY * (4.5 + Math.random() * 3.5) + (Math.random() - 0.5) * 1.4,
+      vz: (Math.random() - 0.5) * 1.2,
+      age: 0,
+      maxAge: 0.2 + Math.random() * 0.16,
+      scale: 0.7 + Math.random() * 0.75,
+      gravityScale: -0.15,
+      mesh,
+    });
+  }
+
+  private spawnEggBreakVfx(x: number, y: number): void {
+    // Dos mitades de cascarón 3D girando al romperse
+    for (const side of [-1, 1]) {
+      const half = new THREE.Mesh(this.hazardEggHalfGeo, this.hazardEggShellMat);
+      half.position.set(x + side * 0.1, y + 0.08, 0);
+      half.rotation.z = side * 0.5;
+      this.fxGroup.add(half);
+      this.particles.push({
+        x: x + side * 0.1,
+        y: y + 0.08,
+        z: 0,
+        vx: side * (2.6 + Math.random() * 1.4),
+        vy: 4.8 + Math.random() * 1.8,
+        vz: (Math.random() - 0.5) * 1.8,
+        age: 0,
+        maxAge: 0.58,
+        scale: 1.0,
+        gravityScale: 1.0,
+        rotSpeedX: (Math.random() - 0.5) * 12,
+        rotSpeedY: side * 8,
+        rotSpeedZ: side * -12,
+        mesh: half,
+      });
+    }
+    // Gotas doradas de yema + onda de impacto en el suelo
+    for (let j = 0; j < 7; j++) {
+      const ang = (j / 7) * Math.PI * 2 + Math.random() * 0.4;
+      const drop = new THREE.Mesh(this.dropletGeo, this.hazardEggYolkMat);
+      drop.position.set(x, y, 0);
+      this.fxGroup.add(drop);
+      this.particles.push({
+        x,
+        y,
+        z: 0,
+        vx: Math.cos(ang) * (2.2 + Math.random() * 2.0),
+        vy: 3.4 + Math.random() * 2.4,
+        vz: Math.sin(ang) * 1.8,
+        age: 0,
+        maxAge: 0.38 + Math.random() * 0.18,
+        scale: 0.9 + Math.random() * 0.5,
+        gravityScale: 0.85,
+        mesh: drop,
+      });
+    }
+    this.spawnShockwaveRing(x, y + 0.04, 0xfef08a, 1.1);
+  }
+
   private spawnBurst(x: number, y: number, z: number, count: number, colorHex: number, speed: number): void {
     const geo = new THREE.BoxGeometry(0.16, 0.16, 0.16);
     const mat = new THREE.MeshBasicMaterial({ color: colorHex });
@@ -7498,9 +10800,17 @@ export class SnowBrosEngine {
       pt.z += pt.vz * dt;
       const life = Math.max(0, 1 - pt.age / pt.maxAge);
       pt.mesh.position.set(pt.x, pt.y, pt.z);
-      pt.mesh.scale.setScalar(pt.scale * life);
-      pt.mesh.rotation.x += dt * 6;
-      pt.mesh.rotation.y += dt * 5;
+      if (pt.growRate) {
+        const ringScale = pt.scale * (0.55 + (1 - life) * 1.45) * Math.min(1, life * 3.2);
+        pt.mesh.scale.set(ringScale, ringScale, ringScale);
+      } else {
+        pt.mesh.scale.setScalar(pt.scale * life);
+      }
+      pt.mesh.rotation.x += dt * (pt.rotSpeedX ?? 6);
+      pt.mesh.rotation.y += dt * (pt.rotSpeedY ?? 5);
+      if (pt.rotSpeedZ) {
+        pt.mesh.rotation.z += dt * pt.rotSpeedZ;
+      }
 
       if (pt.age >= pt.maxAge) {
         this.fxGroup.remove(pt.mesh);
@@ -7546,55 +10856,67 @@ export class SnowBrosEngine {
       }
     }
 
-    if (this.volcanoIslandGroup?.visible) {
-      for (let i = 0; i < this.lavaPlumes.length; i++) {
-        const lp = this.lavaPlumes[i];
-        const cycle = (t * 0.45 + lp.phase) % 1;
-        lp.mesh.position.y = lp.baseY + cycle * 6.5;
-        const sc = 0.55 + cycle * 1.35;
-        lp.mesh.scale.setScalar(sc);
-      }
-    }
-
-    if (this.stormIslandGroup?.visible && this.skyLightningMat) {
+    if (this.iceIslandGroup?.visible && this.skyLightningMat) {
       this.skyLightningTimer -= dt;
       if (this.skyLightningTimer <= 0) {
-        this.skyLightningMat.opacity = 0.55;
-        this.skyLightningTimer = 3.2 + Math.random() * 4.5;
+        this.skyLightningMat.opacity = 0.62;
+        this.thunderBoltBurst = 0.28;
+        const pick = Math.floor(Math.random() * this.lightningBolts.length);
+        for (let b = 0; b < this.lightningBolts.length; b++) {
+          this.lightningBolts[b].visible = b === pick || (Math.random() < 0.35);
+        }
+        this.skyLightningTimer = 2.4 + Math.random() * 3.6;
       } else {
-        this.skyLightningMat.opacity = Math.max(0, this.skyLightningMat.opacity - dt * 2.4);
+        this.skyLightningMat.opacity = Math.max(0, this.skyLightningMat.opacity - dt * 2.6);
+        if (this.thunderBoltBurst > 0) {
+          this.thunderBoltBurst = Math.max(0, this.thunderBoltBurst - dt);
+          const blink = Math.floor(this.thunderBoltBurst * 35) % 2 === 0;
+          if (!blink && this.thunderBoltBurst < 0.06) {
+            for (const bolt of this.lightningBolts) bolt.visible = false;
+          }
+        } else {
+          for (const bolt of this.lightningBolts) bolt.visible = false;
+        }
       }
     }
   }
 
   private updateAmbientSnow(dt: number): void {
     const t = this.clock.elapsedTime;
-    const isVolcano = this.activeIslandTheme === 'volcano';
-    const isStorm = this.activeIslandTheme === 'storm';
+    const isDesert = this.activeIslandTheme === 'desert';
+    const isJungle = this.activeIslandTheme === 'jungle';
+    const isTower = Boolean(LEVELS[this.levelIndex]?.isTowerClimb);
+    const camCenterY = isTower ? (this.camera ? this.camera.position.y : Math.max(5.5, this.player.y + 2)) : 8.5;
+    const minY = isTower ? camCenterY - 9.0 : -0.5;
+    const maxY = isTower ? camCenterY + 9.5 : 17.5;
 
     for (let i = 0; i < this.snowData.length; i++) {
       const f = this.snowData[i];
-      if (isVolcano) {
-        f.y += f.speed * 1.15 * dt;
-        if (f.y > 17.5) {
-          f.y = -0.5;
-          f.x = (Math.random() - 0.5) * 32;
+      if (isDesert) {
+        // Arena dorada soplada por el viento del desierto
+        f.x += f.speed * 1.45 * dt;
+        f.y -= f.speed * 0.25 * dt;
+        if (f.x > 17 || f.y < minY || f.y > maxY) {
+          f.x = -17;
+          f.y = minY + 1.0 + Math.random() * 16.0;
         }
-      } else if (isStorm) {
-        f.y -= f.speed * 0.85 * dt;
-        f.x += f.speed * 0.95 * dt;
-        if (f.y < -0.5 || f.x > 17) {
-          f.y = 17.5;
-          f.x = (Math.random() - 0.5) * 32 - 3;
+      } else if (isJungle) {
+        // Luciérnagas y polen elevándose suavemente entre la selva
+        f.y += f.speed * 0.55 * dt;
+        if (f.y > maxY || f.y < minY - 1.0) {
+          f.y = minY + 0.2;
+          f.x = (Math.random() - 0.5) * 32;
         }
       } else {
-        f.y -= f.speed * dt;
-        if (f.y < -0.5) {
-          f.y = 17.5;
-          f.x = (Math.random() - 0.5) * 32;
+        // Ventisca nevada en la Isla 3 con Aurora Boreal y Truenos
+        f.y -= f.speed * 1.05 * dt;
+        f.x += f.speed * 0.55 * dt;
+        if (f.y < minY || f.y > maxY + 1.0 || f.x > 17) {
+          f.y = maxY;
+          f.x = (Math.random() - 0.5) * 32 - 2;
         }
       }
-      const swayX = f.x + Math.sin(t * 1.6 + f.phase) * (isStorm ? 0.65 : 0.45);
+      const swayX = f.x + Math.sin(t * 1.6 + f.phase) * (isJungle ? 0.75 : 0.45);
       _vec3.set(swayX, f.y, f.z);
       _euler.set(t + f.phase, t * 0.7, 0);
       _quat.setFromEuler(_euler);
@@ -7609,11 +10931,40 @@ export class SnowBrosEngine {
     this.shakeIntensity = Math.max(0, this.shakeIntensity - dt * 1.4);
     const sx = (Math.random() - 0.5) * this.shakeIntensity;
     const sy = (Math.random() - 0.5) * this.shakeIntensity;
+    const def = LEVELS[this.levelIndex];
+
+    const zExtra = this.cameraAspectZBoost;
+    if (def?.isTowerClimb) {
+      const topY = def.towerTopY ?? 28.8;
+      // Mantiene al jugador centrado en pantalla al subir o bajar, y la lava siempre en el borde inferior sin tapar la cámara
+      const lavaMinCamY = Math.max(4.8, this.towerScrollY + 4.4);
+      const trackY = Math.min(topY + 3.2, Math.max(lavaMinCamY, this.player.y + 2.2));
+      if (this.keyLight) {
+        this.keyLight.position.y = trackY + 16.5;
+        this.keyLight.target.position.y = trackY;
+        this.keyLight.target.updateMatrixWorld();
+      }
+      if (this.cameraMode === 'dynamic') {
+        const targetX = this.player.x * 0.2;
+        const targetZ = 22.8 + zExtra;
+        this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, targetX, 6.0, dt) + sx;
+        this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, trackY, 6.0, dt) + sy;
+        this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, targetZ, 6.0, dt);
+        this.camera.lookAt(this.camera.position.x * 0.5, this.camera.position.y - 0.65, 0);
+      } else {
+        const fixedY = Math.min(topY + 2.8, Math.max(5.6, this.towerScrollY + 4.8, this.player.y + 1.8));
+        this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, 0, 7, dt) + sx;
+        this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, fixedY, 7, dt) + sy;
+        this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, 24.4 + zExtra, 7, dt);
+        this.camera.lookAt(0, this.camera.position.y - 0.8, 0);
+      }
+      return;
+    }
 
     if (this.cameraMode === 'dynamic') {
       const targetX = this.player.x * 0.24;
       const targetY = 4.6 + this.player.y * 0.36;
-      const targetZ = 21.8;
+      const targetZ = 21.8 + zExtra;
       this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, targetX, 5.5, dt) + sx;
       this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, targetY, 5.5, dt) + sy;
       this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, targetZ, 5.5, dt);
@@ -7621,7 +10972,7 @@ export class SnowBrosEngine {
     } else {
       this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, 0, 7, dt) + sx;
       this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, 6.1, 7, dt) + sy;
-      this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, 24.4, 7, dt);
+      this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, 24.4 + zExtra, 7, dt);
       this.camera.lookAt(0, 5.3, 0);
     }
   }
@@ -7630,15 +10981,30 @@ export class SnowBrosEngine {
     if (this.disposed) return;
     const w = Math.max(1, this.container.clientWidth || window.innerWidth);
     const h = Math.max(1, this.container.clientHeight || window.innerHeight);
-    this.camera.aspect = w / h;
+    const aspect = w / h;
+    this.camera.aspect = aspect;
+
+    // Preserva el ancho completo de la arena en móviles verticales o pantallas estrechas
+    const baseHalfTanY = Math.tan(THREE.MathUtils.degToRad(21));
+    const minHalfTanY = aspect < 1.45 ? 0.54 / Math.max(0.46, aspect) : baseHalfTanY;
+    const nextFov = THREE.MathUtils.clamp(
+      2 * THREE.MathUtils.radToDeg(Math.atan(Math.max(baseHalfTanY, minHalfTanY))),
+      42,
+      64
+    );
+    this.camera.fov = nextFov;
+    this.cameraAspectZBoost = aspect < 1.0 ? (1.0 - aspect) * 7.5 : 0;
+
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
     this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    this.worldMap?.resize(w, h);
   }
 
   private emitHud(): void {
     const def = LEVELS[this.levelIndex];
-    const remaining = this.enemies.filter((e) => e.state !== 'dead').length;
+    const activeRemaining = this.enemies.filter((e) => e.state !== 'dead').length;
+    const remaining = def?.isTowerClimb ? activeRemaining + this.towerPendingSpawns.length : activeRemaining;
     this.onHudUpdate({
       phase: this.phase,
       mode: this.mode,
@@ -7670,6 +11036,17 @@ export class SnowBrosEngine {
           }
         : null,
       bonusRainSeconds: this.bonusRainTimer > 0 ? Math.max(1, Math.ceil(this.bonusRainTimer)) : null,
+      towerClimb: def?.isTowerClimb
+        ? {
+            progressPct: Math.round(
+              THREE.MathUtils.clamp((this.player.y / (def.towerTopY ?? 28.8)) * 100, 0, 100)
+            ),
+            atSummit: this.towerSummitReached,
+          }
+        : null,
+      timerSeconds: Math.max(0, Math.ceil(this.levelTimeRemaining)),
+      ghostActive: Boolean(this.ghost),
+      worldMap: this.phase === 'worldMap' && this.worldMap ? this.worldMap.getSnapshot() : null,
       customModelsLoaded: {
         player: Boolean(this.customTemplates.player),
         enemyRed: Boolean(this.customTemplates.enemyRed),
@@ -7683,12 +11060,21 @@ export class SnowBrosEngine {
     cancelAnimationFrame(this.frameId);
     clearTimeout(this.frameId);
 
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
     window.removeEventListener('resize', this.handleResizeBound);
+    window.removeEventListener('orientationchange', this.handleResizeBound);
+    document.removeEventListener('fullscreenchange', this.handleResizeBound);
+    document.removeEventListener('webkitfullscreenchange', this.handleResizeBound);
     window.removeEventListener('keydown', this.handleKeyDownBound);
     window.removeEventListener('keyup', this.handleKeyUpBound);
+    this.renderer.domElement.removeEventListener('pointermove', this.handleMapPointerMoveBound);
+    this.renderer.domElement.removeEventListener('pointerdown', this.handleMapPointerDownBound);
+    this.renderer.domElement.removeEventListener('pointerup', this.handleMapPointerUpBound);
     this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLostBound);
     this.renderer.domElement.removeEventListener('webglcontextrestored', this.handleContextRestoredBound);
 
+    this.worldMap?.dispose();
     this.audio.dispose();
 
     for (const id of Array.from(this.waterTrails.keys())) {

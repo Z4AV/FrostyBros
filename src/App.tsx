@@ -3,17 +3,23 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
   ArrowLeft,
+  ArrowRight,
   BookOpen,
   Camera,
   ChevronDown,
   ChevronUp,
+  Clock,
+  Compass,
   Crown,
   Droplets,
   Heart,
   Home,
+  Maximize2,
+  Minimize2,
   Pause,
   Play,
   RotateCcw,
+  Skull,
   Snowflake,
   Sparkles,
   Upload,
@@ -57,6 +63,10 @@ const INITIAL_HUD: HudSnapshot = {
   muted: false,
   bannerText: null,
   bonusRainSeconds: null,
+  towerClimb: null,
+  timerSeconds: 180,
+  ghostActive: false,
+  worldMap: null,
   boss: null,
   customModelsLoaded: {
     player: false,
@@ -64,6 +74,13 @@ const INITIAL_HUD: HudSnapshot = {
     enemyBlue: false,
   },
 };
+
+function formatClock(totalSeconds: number | null): string {
+  const sec = Math.max(0, totalSeconds ?? 0);
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return `${mins}:${rem.toString().padStart(2, '0')}`;
+}
 
 function HeroElementIcon({ id, className }: { id: ElementalHeroId; className?: string }) {
   if (id === 'water') return <Droplets className={className} />;
@@ -527,6 +544,7 @@ function HeroViewframe({ hero }: { hero: HeroDefinition }) {
 // APLICACIÓN PRINCIPAL FROSTY BROS
 // ============================================================================
 export default function App() {
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const mountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<SnowBrosEngine | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -534,11 +552,31 @@ export default function App() {
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
   const [selectedHeroId, setSelectedHeroId] = useState<ElementalHeroId>('snow');
   const [showHeroPanel, setShowHeroPanel] = useState(false);
-  const [startStageIndex, setStartStageIndex] = useState<number>(0);
   const [contextLost, setContextLost] = useState(false);
   const [dockOpen, setDockOpen] = useState(false);
+  const [mapDockOpen, setMapDockOpen] = useState(false);
   const [pendingTarget, setPendingTarget] = useState<CustomModelTarget>('player');
+  const [pendingIsland, setPendingIsland] = useState<1 | 2 | 3 | null>(null);
+  const [islandGlbInfo, setIslandGlbInfo] = useState<string | null>(null);
   const [modelError, setModelError] = useState<string | null>(null);
+  const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
+  const [immersiveExpanded, setImmersiveExpanded] = useState(false);
+  const [isTouchDevice, setIsTouchDevice] = useState(false);
+
+  const getFullscreenElement = (): Element | null => {
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      mozFullScreenElement?: Element | null;
+      msFullscreenElement?: Element | null;
+    };
+    return (
+      doc.fullscreenElement ||
+      doc.webkitFullscreenElement ||
+      doc.mozFullScreenElement ||
+      doc.msFullscreenElement ||
+      null
+    );
+  };
 
   useEffect(() => {
     const container = mountRef.current;
@@ -557,6 +595,123 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    const syncFullscreen = () => {
+      const active = Boolean(getFullscreenElement());
+      setIsNativeFullscreen(active);
+      if (active) {
+        setImmersiveExpanded(false);
+      }
+      engineRef.current?.clearVirtualInputs();
+      window.setTimeout(() => engineRef.current?.forceResize(), 60);
+    };
+
+    const handleBlur = () => {
+      engineRef.current?.clearVirtualInputs();
+    };
+
+    const coarseQuery = window.matchMedia?.('(pointer: coarse)');
+    const syncTouch = () => {
+      const hasTouch =
+        Boolean(coarseQuery?.matches) ||
+        navigator.maxTouchPoints > 0 ||
+        'ontouchstart' in window ||
+        window.innerWidth < 768;
+      setIsTouchDevice(hasTouch);
+    };
+
+    syncFullscreen();
+    syncTouch();
+
+    document.addEventListener('fullscreenchange', syncFullscreen);
+    document.addEventListener('webkitfullscreenchange', syncFullscreen);
+    document.addEventListener('mozfullscreenchange', syncFullscreen);
+    document.addEventListener('MSFullscreenChange', syncFullscreen);
+    window.addEventListener('blur', handleBlur);
+    window.addEventListener('resize', syncTouch);
+    coarseQuery?.addEventListener?.('change', syncTouch);
+
+    return () => {
+      document.removeEventListener('fullscreenchange', syncFullscreen);
+      document.removeEventListener('webkitfullscreenchange', syncFullscreen);
+      document.removeEventListener('mozfullscreenchange', syncFullscreen);
+      document.removeEventListener('MSFullscreenChange', syncFullscreen);
+      window.removeEventListener('blur', handleBlur);
+      window.removeEventListener('resize', syncTouch);
+      coarseQuery?.removeEventListener?.('change', syncTouch);
+    };
+  }, []);
+
+  const isFullscreenActive = isNativeFullscreen || immersiveExpanded;
+
+  const toggleFullscreen = async () => {
+    const doc = document as Document & {
+      webkitExitFullscreen?: () => Promise<void> | void;
+      mozCancelFullScreen?: () => Promise<void> | void;
+      msExitFullscreen?: () => Promise<void> | void;
+    };
+
+    if (getFullscreenElement()) {
+      try {
+        if (doc.exitFullscreen) await doc.exitFullscreen();
+        else if (doc.webkitExitFullscreen) await doc.webkitExitFullscreen();
+        else if (doc.mozCancelFullScreen) await doc.mozCancelFullScreen();
+        else if (doc.msExitFullscreen) await doc.msExitFullscreen();
+      } catch {
+        // Ignorar si el navegador ya salió de pantalla completa
+      }
+      setImmersiveExpanded(false);
+      window.setTimeout(() => engineRef.current?.forceResize(), 80);
+      return;
+    }
+
+    if (immersiveExpanded) {
+      setImmersiveExpanded(false);
+      window.setTimeout(() => engineRef.current?.forceResize(), 80);
+      return;
+    }
+
+    const target = (rootRef.current || document.documentElement) as HTMLElement & {
+      webkitRequestFullscreen?: () => Promise<void> | void;
+      mozRequestFullScreen?: () => Promise<void> | void;
+      msRequestFullscreen?: () => Promise<void> | void;
+    };
+
+    let enteredNative = false;
+    try {
+      if (target.requestFullscreen) {
+        try {
+          await target.requestFullscreen({ navigationUI: 'hide' } as FullscreenOptions);
+        } catch {
+          await target.requestFullscreen();
+        }
+        enteredNative = Boolean(getFullscreenElement());
+      } else if (target.webkitRequestFullscreen) {
+        await target.webkitRequestFullscreen();
+        enteredNative = Boolean(getFullscreenElement());
+      } else if (target.mozRequestFullScreen) {
+        await target.mozRequestFullScreen();
+        enteredNative = Boolean(getFullscreenElement());
+      } else if (target.msRequestFullscreen) {
+        await target.msRequestFullscreen();
+        enteredNative = Boolean(getFullscreenElement());
+      }
+    } catch {
+      enteredNative = false;
+    }
+
+    if (!enteredNative) {
+      setImmersiveExpanded(true);
+      try {
+        window.scrollTo(0, 1);
+      } catch {
+        // Sin efecto en iframes restringidos
+      }
+    }
+
+    window.setTimeout(() => engineRef.current?.forceResize(), 90);
+  };
+
   const handleSelectHero = (hero: HeroDefinition) => {
     setSelectedHeroId(hero.id);
     engineRef.current?.selectHero(hero.id);
@@ -564,12 +719,24 @@ export default function App() {
 
   const handleStart = (mode: GameMode) => {
     setShowHeroPanel(false);
-    engineRef.current?.startGame(mode, selectedHeroId, startStageIndex);
+    if (mode === 'story') {
+      engineRef.current?.openWorldMap(selectedHeroId);
+    } else {
+      engineRef.current?.startGame('arcade', selectedHeroId, 0);
+    }
   };
 
   const handleModelUploadClick = (target: CustomModelTarget) => {
+    setPendingIsland(null);
     setPendingTarget(target);
     setModelError(null);
+    fileInputRef.current?.click();
+  };
+
+  const handleIslandUploadClick = (island: 1 | 2 | 3) => {
+    setPendingIsland(island);
+    setModelError(null);
+    setIslandGlbInfo(null);
     fileInputRef.current?.click();
   };
 
@@ -578,7 +745,16 @@ export default function App() {
     e.target.value = '';
     if (!file || !engineRef.current) return;
     try {
-      await engineRef.current.loadCustomModelFromFile(pendingTarget, file);
+      if (pendingIsland !== null) {
+        const res = await engineRef.current.loadWorldMapIslandGlb(pendingIsland, file);
+        setIslandGlbInfo(
+          res.foundNodes.length > 0
+            ? `Isla ${pendingIsland} cargada (${res.foundNodes.length} nodos: ${res.foundNodes.join(', ')})`
+            : `Isla ${pendingIsland} cargada (sin nodos numerados; usando guía)`
+        );
+      } else {
+        await engineRef.current.loadCustomModelFromFile(pendingTarget, file);
+      }
     } catch {
       setModelError('No se pudo cargar el archivo .glb/.gltf. Verifica que sea un modelo válido.');
     }
@@ -592,15 +768,42 @@ export default function App() {
     onPointerUp: () => engineRef.current?.setVirtualInput(key, false),
     onPointerLeave: () => engineRef.current?.setVirtualInput(key, false),
     onPointerCancel: () => engineRef.current?.setVirtualInput(key, false),
+    onContextMenu: (e: React.MouseEvent) => e.preventDefault(),
   });
 
   const activeHero = HERO_ROSTER.find((h) => h.id === selectedHeroId) || HERO_ROSTER[0];
   const currentHeroHud = HERO_ROSTER.find((h) => h.id === hud.heroId) || HERO_ROSTER[0];
 
   return (
-    <div className="relative w-screen h-screen overflow-hidden bg-[#0c1424] text-slate-100">
+    <div
+      ref={rootRef}
+      className="relative w-screen h-[100dvh] overflow-hidden bg-[#0c1424] text-slate-100 select-none"
+    >
       {/* Contenedor dedicado exclusivamente al canvas WebGL del juego */}
-      <div ref={mountRef} className="w-full h-full" />
+      <div ref={mountRef} className="w-full h-full touch-none" />
+
+      {/* Botón flotante de Pantalla Completa en esquina superior derecha (Menú Principal) */}
+      {hud.phase === 'title' && (
+        <button
+          type="button"
+          onClick={toggleFullscreen}
+          className="fixed top-[max(0.75rem,env(safe-area-inset-top))] right-[max(0.75rem,env(safe-area-inset-right))] z-40 flex items-center gap-1.5 px-3 py-2 rounded-2xl bg-zinc-200/86 hover:bg-white border border-white/85 text-zinc-900 font-extrabold text-xs transition-all cursor-pointer shadow-[inset_0_1px_0_rgba(255,255,255,0.9),0_8px_22px_rgba(15,23,42,0.22)]"
+          title={isFullscreenActive ? 'Salir de pantalla completa' : 'Ampliar a pantalla completa'}
+          aria-label={isFullscreenActive ? 'Salir de pantalla completa' : 'Ampliar a pantalla completa'}
+        >
+          {isFullscreenActive ? (
+            <>
+              <Minimize2 className="w-4 h-4 text-sky-700" />
+              <span className="hidden sm:inline">Salir</span>
+            </>
+          ) : (
+            <>
+              <Maximize2 className="w-4 h-4 text-sky-700" />
+              <span className="hidden sm:inline">Pantalla completa</span>
+            </>
+          )}
+        </button>
+      )}
 
       <input
         ref={fileInputRef}
@@ -684,39 +887,13 @@ export default function App() {
                   <Users className="w-4 h-4 text-zinc-800" />
                   <span>Selección de Personajes y Vista 3D</span>
                 </button>
-
-                {/* Selector de inicio rápido */}
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
-                  <span className="text-zinc-700 font-semibold">Inicio de fase:</span>
-                  <div className="flex items-center gap-1 p-1 rounded-2xl bg-zinc-300/65 border border-white/70 shadow-inner">
-                    {[
-                      { idx: 0, label: 'Nivel 1' },
-                      { idx: 10, label: 'Jefe 1 (Nv. 11)' },
-                      { idx: 21, label: 'Jefe 2 (Nv. 22)' },
-                      { idx: 32, label: 'Jefe Final (Nv. 33)' },
-                    ].map((opt) => (
-                      <button
-                        key={opt.idx}
-                        type="button"
-                        onClick={() => setStartStageIndex(opt.idx)}
-                        className={`px-2.5 py-1 text-xs font-bold rounded-xl transition-all whitespace-nowrap shrink-0 cursor-pointer ${
-                          startStageIndex === opt.idx
-                            ? 'bg-white/92 text-zinc-900 shadow-sm border border-white'
-                            : 'text-zinc-700 hover:text-zinc-900 hover:bg-white/40'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
               </div>
             </div>
           )}
 
           {/* Vista 2: Panel separado de Selección de Personajes con VIEWFRAME 3D compacto */}
           {showHeroPanel && (
-            <div className="pointer-events-auto relative z-10 w-full max-w-3xl rounded-3xl bg-zinc-200/82 border border-white/80 text-zinc-900 p-3.5 sm:p-5 shadow-[inset_0_1px_0_rgba(255,255,255,0.85),0_20px_50px_rgba(15,23,42,0.22)]">
+            <div className="pointer-events-auto relative z-10 w-full max-w-3xl max-h-[calc(100dvh-2rem)] overflow-y-auto touch-pan-y rounded-3xl bg-zinc-200/82 border border-white/80 text-zinc-900 p-3.5 sm:p-5 shadow-[inset_0_1px_0_rgba(255,255,255,0.85),0_20px_50px_rgba(15,23,42,0.22)]">
               <div className="flex items-center justify-between gap-3 pb-2.5 border-b border-zinc-400/35">
                 <div>
                   <h2 className="text-lg sm:text-xl font-extrabold text-zinc-900 leading-tight">
@@ -835,46 +1012,116 @@ export default function App() {
       {/* BARRA SUPERIOR HUD DURANTE PARTIDA (VIDRIO GRIS CLARO REDONDEADO)     */}
       {/* ==================================================================== */}
       {hud.phase !== 'title' && (
-        <header className="pointer-events-none absolute top-0 left-0 right-0 z-10 flex flex-col gap-2 px-3 sm:px-5 pt-3">
-          <div className="pointer-events-auto flex items-center justify-between gap-4 px-4 py-2 rounded-2xl bg-zinc-200/82 border border-white/75 text-zinc-900 shadow-[inset_0_1px_0_rgba(255,255,255,0.85),0_10px_28px_rgba(15,23,42,0.24)]">
-            <div className="flex items-center gap-4">
-              <div className="flex items-center gap-2">
-                <HeroElementIcon id={currentHeroHud.id} className="w-5 h-5 text-sky-700 shrink-0" />
-                <span className="text-lg font-extrabold tracking-tight text-zinc-900 whitespace-nowrap">
+        <header className="pointer-events-none absolute top-0 left-0 right-0 z-10 flex flex-col gap-2 px-[max(0.65rem,env(safe-area-inset-left))] sm:px-5 pt-[max(0.5rem,env(safe-area-inset-top))]">
+          <div className="pointer-events-auto flex items-center justify-between gap-2 sm:gap-4 px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-2xl bg-zinc-200/82 border border-white/75 text-zinc-900 shadow-[inset_0_1px_0_rgba(255,255,255,0.85),0_10px_28px_rgba(15,23,42,0.24)]">
+            <div className="flex items-center gap-2 sm:gap-4 min-w-0">
+              <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+                <HeroElementIcon id={currentHeroHud.id} className="w-4 h-4 sm:w-5 sm:h-5 text-sky-700 shrink-0" />
+                <span className="hidden md:inline text-lg font-extrabold tracking-tight text-zinc-900 whitespace-nowrap">
                   Frosty Bros
                 </span>
               </div>
 
-              <div className="hidden sm:flex items-center gap-3 text-sm text-zinc-700 font-medium">
-                <span className="font-mono-num font-extrabold text-zinc-900">
-                  {hud.score.toString().padStart(6, '0')}
-                </span>
-                <span className="text-zinc-500" aria-hidden="true">·</span>
-                <span className="text-zinc-800 font-semibold">{currentHeroHud.name}</span>
-                <span className="text-zinc-500" aria-hidden="true">·</span>
-                <span>
-                  Piso <strong className="font-mono-num text-sky-800">{hud.level}</strong>/{hud.maxLevels}
-                </span>
-                <span className="text-zinc-500" aria-hidden="true">·</span>
-                <span>
-                  Enemigos <strong className="font-mono-num text-zinc-900">{hud.enemiesRemaining}</strong>
-                </span>
-              </div>
+              {/* Resumen compacto para móvil */}
+              {hud.phase === 'worldMap' && hud.worldMap ? (
+                <div className="flex sm:hidden items-center gap-2 text-xs text-zinc-800 font-bold truncate">
+                  <span className="text-sky-800">Isla {hud.worldMap.currentIsland}/3</span>
+                  <span className="text-zinc-500" aria-hidden="true">·</span>
+                  <span className="font-mono-num">Nv.{hud.worldMap.currentLevel}/33</span>
+                </div>
+              ) : (
+                <div className="flex sm:hidden items-center gap-1.5 text-xs text-zinc-800 font-bold truncate">
+                  <span className="font-mono-num font-extrabold text-zinc-900">
+                    {hud.score.toString().padStart(5, '0')}
+                  </span>
+                  <span className="text-zinc-500" aria-hidden="true">·</span>
+                  <span className="font-mono-num text-sky-800">Nv.{hud.level}</span>
+                  <span className="text-zinc-500" aria-hidden="true">·</span>
+                  <span className="font-mono-num">En.{hud.enemiesRemaining}</span>
+                  <span className="text-zinc-500" aria-hidden="true">·</span>
+                  {hud.ghostActive ? (
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg bg-purple-700 text-white font-extrabold text-[10px]">
+                      <Skull className="w-3 h-3" />
+                      FANTASMA
+                    </span>
+                  ) : (
+                    <span
+                      className={`inline-flex items-center gap-0.5 font-mono-num font-extrabold ${
+                        (hud.timerSeconds ?? 180) <= 30 ? 'text-rose-700' : 'text-zinc-800'
+                      }`}
+                    >
+                      <Clock className="w-3 h-3" />
+                      {formatClock(hud.timerSeconds)}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {hud.phase === 'worldMap' && hud.worldMap ? (
+                <div className="hidden sm:flex items-center gap-3 text-sm text-zinc-700 font-medium">
+                  <span className="text-zinc-900 font-bold">Mapa del Mundo</span>
+                  <span className="text-zinc-500" aria-hidden="true">·</span>
+                  <span>
+                    Isla <strong className="font-mono-num text-sky-800">{hud.worldMap.currentIsland}</strong>/3
+                    {' '}({hud.worldMap.currentIsland === 1 ? 'Desierto' : hud.worldMap.currentIsland === 2 ? 'Jungla' : 'Cumbres'})
+                  </span>
+                  <span className="text-zinc-500" aria-hidden="true">·</span>
+                  <span>
+                    Completados <strong className="font-mono-num text-emerald-700">{hud.worldMap.completedCount}</strong>/33
+                  </span>
+                </div>
+              ) : (
+                <div className="hidden sm:flex items-center gap-3 text-sm text-zinc-700 font-medium">
+                  <span className="font-mono-num font-extrabold text-zinc-900">
+                    {hud.score.toString().padStart(6, '0')}
+                  </span>
+                  <span className="text-zinc-500" aria-hidden="true">·</span>
+                  <span className="text-zinc-800 font-semibold">{currentHeroHud.name}</span>
+                  <span className="text-zinc-500" aria-hidden="true">·</span>
+                  <span>
+                    Piso <strong className="font-mono-num text-sky-800">{hud.level}</strong>/{hud.maxLevels}
+                  </span>
+                  <span className="text-zinc-500" aria-hidden="true">·</span>
+                  <span>
+                    Enemigos <strong className="font-mono-num text-zinc-900">{hud.enemiesRemaining}</strong>
+                  </span>
+                  <span className="text-zinc-500" aria-hidden="true">·</span>
+                  {hud.ghostActive ? (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-xl bg-purple-700 border border-purple-400 text-white font-extrabold text-xs">
+                      <Skull className="w-3.5 h-3.5" />
+                      ¡FANTASMA!
+                    </span>
+                  ) : (
+                    <span
+                      className={`inline-flex items-center gap-1 font-mono-num font-extrabold ${
+                        (hud.timerSeconds ?? 180) <= 30
+                          ? 'px-2 py-0.5 rounded-xl bg-rose-600 text-white'
+                          : 'text-zinc-900'
+                      }`}
+                    >
+                      <Clock className="w-3.5 h-3.5" />
+                      {formatClock(hud.timerSeconds)}
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
-              <div className="flex items-center gap-1 mr-1" aria-label={`Vidas: ${hud.lives}`}>
-                {[0, 1, 2].map((idx) => (
-                  <Heart
-                    key={idx}
-                    className={`w-4 h-4 ${
-                      idx < hud.lives ? 'text-rose-600 fill-rose-600' : 'text-zinc-400'
-                    }`}
-                  />
-                ))}
-              </div>
+            <div className="flex items-center gap-1 sm:gap-2 shrink-0">
+              {hud.phase !== 'worldMap' && (
+                <div className="flex items-center gap-0.5 sm:gap-1 mr-0.5 sm:mr-1" aria-label={`Vidas: ${hud.lives}`}>
+                  {[0, 1, 2].map((idx) => (
+                    <Heart
+                      key={idx}
+                      className={`w-3.5 h-3.5 sm:w-4 sm:h-4 ${
+                        idx < hud.lives ? 'text-rose-600 fill-rose-600' : 'text-zinc-400'
+                      }`}
+                    />
+                  ))}
+                </div>
+              )}
 
-              {(hud.speedBoost || hud.powerSnow || hud.rangeBoost || hud.giantBoost) && (
+              {hud.phase !== 'worldMap' && (hud.speedBoost || hud.powerSnow || hud.rangeBoost || hud.giantBoost) && (
                 <div className="hidden md:flex items-center gap-1.5 text-[11px] font-extrabold whitespace-nowrap">
                   {hud.powerSnow && (
                     <span className="px-2 py-0.5 rounded-xl bg-sky-500/20 border border-sky-400/60 text-sky-900">
@@ -900,43 +1147,76 @@ export default function App() {
                 </div>
               )}
 
-              <button
-                type="button"
-                onClick={() => engineRef.current?.toggleCameraMode()}
-                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold rounded-2xl bg-zinc-300/75 hover:bg-white/85 border border-white/75 text-zinc-900 transition-all whitespace-nowrap shrink-0 cursor-pointer shadow-sm"
-              >
-                <Camera className="w-3.5 h-3.5 text-sky-700" />
-                <span className="hidden sm:inline">{hud.cameraMode === 'dynamic' ? 'Cámara 3D' : 'Frontal'}</span>
-              </button>
+              {hud.phase === 'worldMap' && hud.worldMap ? (
+                <button
+                  type="button"
+                  onClick={() => engineRef.current?.worldMapToggleOverview()}
+                  className="flex items-center gap-1.5 p-1.5 sm:px-3 sm:py-1.5 text-xs font-bold rounded-xl sm:rounded-2xl bg-zinc-300/75 hover:bg-white/85 border border-white/75 text-zinc-900 transition-all whitespace-nowrap shrink-0 cursor-pointer shadow-sm"
+                  aria-label="Alternar vista de las 3 islas"
+                >
+                  <Compass className="w-3.5 h-3.5 text-sky-700" />
+                  <span className="hidden sm:inline">
+                    {hud.worldMap.overviewCamera ? 'Seguir Héroe' : 'Ver 3 Islas'}
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => engineRef.current?.toggleCameraMode()}
+                  className="flex items-center gap-1.5 p-1.5 sm:px-3 sm:py-1.5 text-xs font-bold rounded-xl sm:rounded-2xl bg-zinc-300/75 hover:bg-white/85 border border-white/75 text-zinc-900 transition-all whitespace-nowrap shrink-0 cursor-pointer shadow-sm"
+                  aria-label="Cambiar cámara"
+                >
+                  <Camera className="w-3.5 h-3.5 text-sky-700" />
+                  <span className="hidden sm:inline">{hud.cameraMode === 'dynamic' ? 'Cámara 3D' : 'Frontal'}</span>
+                </button>
+              )}
 
               <button
                 type="button"
                 onClick={() => engineRef.current?.toggleMute()}
-                className="p-2 rounded-2xl bg-zinc-300/75 hover:bg-white/85 border border-white/75 text-zinc-900 transition-all shrink-0 cursor-pointer shadow-sm"
+                className="p-1.5 sm:p-2 rounded-xl sm:rounded-2xl bg-zinc-300/75 hover:bg-white/85 border border-white/75 text-zinc-900 transition-all shrink-0 cursor-pointer shadow-sm"
                 aria-label={hud.muted ? 'Activar sonido' : 'Silenciar sonido'}
               >
-                {hud.muted ? <VolumeX className="w-4 h-4 text-zinc-600" /> : <Volume2 className="w-4 h-4 text-sky-700" />}
+                {hud.muted ? <VolumeX className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-zinc-600" /> : <Volume2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-sky-700" />}
               </button>
 
               {(hud.phase === 'playing' || hud.phase === 'paused') && (
                 <button
                   type="button"
                   onClick={() => engineRef.current?.togglePause()}
-                  className="p-2 rounded-2xl bg-zinc-300/75 hover:bg-white/85 border border-white/75 text-zinc-900 transition-all shrink-0 cursor-pointer shadow-sm"
+                  className="p-1.5 sm:p-2 rounded-xl sm:rounded-2xl bg-zinc-300/75 hover:bg-white/85 border border-white/75 text-zinc-900 transition-all shrink-0 cursor-pointer shadow-sm"
                   aria-label={hud.phase === 'paused' ? 'Reanudar' : 'Pausar'}
                 >
-                  {hud.phase === 'paused' ? <Play className="w-4 h-4 text-emerald-700" /> : <Pause className="w-4 h-4" />}
+                  {hud.phase === 'paused' ? <Play className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-emerald-700" /> : <Pause className="w-3.5 h-3.5 sm:w-4 sm:h-4" />}
                 </button>
               )}
 
               <button
                 type="button"
                 onClick={() => engineRef.current?.returnToTitle()}
-                className="p-2 rounded-2xl bg-zinc-300/75 hover:bg-white/85 border border-white/75 text-zinc-900 transition-all shrink-0 cursor-pointer shadow-sm"
+                className="p-1.5 sm:p-2 rounded-xl sm:rounded-2xl bg-zinc-300/75 hover:bg-white/85 border border-white/75 text-zinc-900 transition-all shrink-0 cursor-pointer shadow-sm"
                 title="Volver al menú principal"
                 aria-label="Volver al menú principal"
               >
-                <Home className="w-4 h-4" />
+                <Home className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={toggleFullscreen}
+                className={`flex items-center gap-1 p-1.5 sm:px-2.5 sm:py-2 rounded-xl sm:rounded-2xl border transition-all shrink-0 cursor-pointer shadow-sm ${
+                  isFullscreenActive
+                    ? 'bg-sky-600 hover:bg-sky-500 border-sky-300 text-white'
+                    : 'bg-white/90 hover:bg-white border-white text-zinc-900'
+                }`}
+                title={isFullscreenActive ? 'Salir de pantalla completa' : 'Ampliar a pantalla completa'}
+                aria-label={isFullscreenActive ? 'Salir de pantalla completa' : 'Ampliar a pantalla completa'}
+              >
+                {isFullscreenActive ? (
+                  <Minimize2 className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                ) : (
+                  <Maximize2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-sky-700" />
+                )}
               </button>
             </div>
           </div>
@@ -1004,17 +1284,143 @@ export default function App() {
               </p>
             </div>
           )}
+          {hud.towerClimb && hud.phase === 'playing' && (
+            <div className="mx-auto w-full max-w-md bg-zinc-200/86 border border-white/75 text-zinc-900 rounded-2xl px-4 py-2 shadow-lg">
+              <div className="flex items-center justify-between text-xs font-extrabold text-zinc-900 mb-1">
+                <span className="flex items-center gap-1.5 text-sky-900">
+                  <ChevronUp className="w-3.5 h-3.5 text-sky-700" />
+                  {hud.towerClimb.atSummit ? '¡CIMA ALCANZADA!' : 'ASCENSO VERTICAL CONTRA RELOJ'}
+                </span>
+                <span className="font-mono-num text-amber-800">{hud.towerClimb.progressPct}%</span>
+              </div>
+              <div className="w-full h-2 rounded-full bg-zinc-400/50 overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-200 ${
+                    hud.towerClimb.atSummit
+                      ? 'bg-gradient-to-r from-amber-500 to-rose-500'
+                      : 'bg-gradient-to-r from-sky-500 to-amber-400'
+                  }`}
+                  style={{ width: `${Math.max(0, Math.min(100, hud.towerClimb.progressPct))}%` }}
+                />
+              </div>
+              <p className="mt-1 text-[11px] text-zinc-800 text-center font-bold">
+                {hud.towerClimb.atSummit
+                  ? 'Derrota a todos los enemigos de esta cámara para enfrentar al Jefe.'
+                  : '¡Sube rápido! La lava ardiente asciende desde abajo; evita tocar el fuego.'}
+              </p>
+            </div>
+          )}
         </header>
       )}
 
-      {/* Banner flotante de nivel */}
-      {hud.bannerText && hud.phase === 'playing' && (
+      {/* Banner flotante de nivel o aviso del mapa */}
+      {hud.bannerText && (hud.phase === 'playing' || hud.phase === 'worldMap') && (
         <div
-          className={`pointer-events-none absolute left-1/2 -translate-x-1/2 z-10 px-5 py-2 rounded-2xl bg-zinc-200/86 border border-white/75 text-base font-extrabold tracking-wide text-zinc-900 shadow-lg whitespace-nowrap ${
-            hud.boss || hud.bonusRainSeconds !== null ? 'top-36' : 'top-24'
+          className={`pointer-events-none absolute left-1/2 -translate-x-1/2 z-10 px-5 py-2 rounded-2xl bg-zinc-200/86 border border-white/75 text-sm sm:text-base font-extrabold tracking-wide text-zinc-900 shadow-lg whitespace-nowrap ${
+            hud.boss || hud.bonusRainSeconds !== null || hud.towerClimb ? 'top-36' : 'top-20 sm:top-24'
           }`}
         >
           {hud.bannerText}
+        </div>
+      )}
+
+      {/* Dock inferior del Mapa del Mundo 3D (Modo Historia estilo Mario Bros) */}
+      {hud.phase === 'worldMap' && hud.worldMap && (
+        <div className="pointer-events-none absolute bottom-[max(0.75rem,env(safe-area-inset-bottom))] left-1/2 -translate-x-1/2 z-20 flex flex-col items-center gap-1.5 w-[min(640px,95vw)]">
+          <div className="pointer-events-auto w-full rounded-3xl bg-zinc-200/88 border border-white/85 text-zinc-900 px-3 sm:px-4 py-2.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.9),0_14px_34px_rgba(15,23,42,0.28)] flex flex-col gap-2">
+            <div className="flex items-center justify-between gap-2 sm:gap-3">
+              <button
+                type="button"
+                onClick={() => engineRef.current?.worldMapStep(-1)}
+                disabled={hud.worldMap.currentLevel <= 1}
+                className="flex items-center justify-center w-11 h-11 sm:w-12 sm:h-11 rounded-2xl bg-zinc-300/80 hover:bg-white disabled:opacity-40 border border-white/80 text-zinc-900 font-extrabold transition-all cursor-pointer disabled:cursor-not-allowed shrink-0 shadow-sm"
+                aria-label="Nivel anterior"
+              >
+                <ArrowLeft className="w-4 h-4" />
+              </button>
+
+              <div className="min-w-0 flex-1 text-center">
+                <div className="flex items-center justify-center gap-1.5 text-[11px] sm:text-xs font-extrabold text-sky-800 uppercase tracking-wide">
+                  <span>Isla {hud.worldMap.currentIsland}</span>
+                  <span>·</span>
+                  <span>Nivel {hud.worldMap.currentLevel}</span>
+                  {hud.worldMap.isBoss && (
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg bg-rose-500/20 border border-rose-500/40 text-rose-800">
+                      <Crown className="w-3 h-3" /> Jefe
+                    </span>
+                  )}
+                </div>
+                <div className="text-sm sm:text-base font-extrabold text-zinc-900 truncate">
+                  {hud.worldMap.levelName}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => engineRef.current?.worldMapStep(1)}
+                disabled={hud.worldMap.currentLevel >= hud.worldMap.maxUnlockedLevel}
+                className="flex items-center justify-center w-11 h-11 sm:w-12 sm:h-11 rounded-2xl bg-zinc-300/80 hover:bg-white disabled:opacity-40 border border-white/80 text-zinc-900 font-extrabold transition-all cursor-pointer disabled:cursor-not-allowed shrink-0 shadow-sm"
+                aria-label="Siguiente nivel"
+              >
+                <ArrowRight className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => engineRef.current?.worldMapPlayCurrent()}
+                className="flex items-center justify-center gap-1.5 px-4 sm:px-5 h-11 rounded-2xl bg-sky-600 hover:bg-sky-500 border border-sky-300 text-white font-extrabold text-sm sm:text-base transition-all cursor-pointer whitespace-nowrap shrink-0 shadow-md"
+              >
+                <Play className="w-4 h-4 fill-current" />
+                <span>Play</span>
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-zinc-400/35 text-[11px] text-zinc-700">
+              <span>
+                Toca cualquier círculo desbloqueado o usa <strong className="text-zinc-900">←/→</strong> y pulsa <strong className="text-zinc-900">Play</strong>
+              </span>
+              <button
+                type="button"
+                onClick={() => setMapDockOpen((v) => !v)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-zinc-300/75 hover:bg-white border border-white/75 text-zinc-900 font-bold cursor-pointer transition-all"
+              >
+                <Upload className="w-3 h-3 text-sky-700" />
+                <span>{mapDockOpen ? 'Ocultar Islas .GLB' : 'Importar Islas .GLB'}</span>
+              </button>
+            </div>
+
+            {mapDockOpen && (
+              <div className="pt-1.5 border-t border-zinc-400/30 flex flex-col gap-2 text-xs">
+                <p className="text-[11px] text-zinc-700 leading-snug">
+                  Carga tus 3 modelos de Blender (.glb) con objetos separados llamados{' '}
+                  <strong className="text-zinc-900">1..11</strong> (Isla 1),{' '}
+                  <strong className="text-zinc-900">12..22</strong> (Isla 2) y{' '}
+                  <strong className="text-zinc-900">23..33</strong> (Isla 3), o guárdalos en{' '}
+                  <code className="font-mono-num text-[10px] bg-white/60 px-1 rounded">public/models/island_1.glb</code>,{' '}
+                  <code className="font-mono-num text-[10px] bg-white/60 px-1 rounded">island_2.glb</code> y{' '}
+                  <code className="font-mono-num text-[10px] bg-white/60 px-1 rounded">island_3.glb</code>.
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  {([1, 2, 3] as const).map((isl) => (
+                    <button
+                      key={isl}
+                      type="button"
+                      onClick={() => handleIslandUploadClick(isl)}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/85 hover:bg-white border border-white text-zinc-900 font-bold cursor-pointer shadow-sm transition-all"
+                    >
+                      <Upload className="w-3.5 h-3.5 text-sky-700" />
+                      <span>
+                        Isla {isl} ({isl === 1 ? '1-11' : isl === 2 ? '12-22' : '23-33'})
+                        {hud.worldMap?.islandsLoaded[isl] ? ' ✓' : ''}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+                {islandGlbInfo && <span className="text-emerald-800 font-semibold text-[11px]">{islandGlbInfo}</span>}
+                {modelError && <span className="text-rose-700 font-semibold text-[11px]">{modelError}</span>}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -1054,7 +1460,7 @@ export default function App() {
           <div className="w-full max-w-sm rounded-3xl bg-zinc-200/88 border border-white/80 text-zinc-900 p-6 shadow-[inset_0_1px_0_rgba(255,255,255,0.85),0_20px_50px_rgba(15,23,42,0.3)] text-center">
             <h2 className="text-2xl font-extrabold text-zinc-900">Juego en Pausa</h2>
             <p className="mt-1.5 text-sm text-zinc-700">Pulsa P o Esc para continuar.</p>
-            <div className="mt-5 flex gap-3">
+            <div className="mt-5 flex flex-wrap gap-2.5">
               <button
                 type="button"
                 onClick={() => engineRef.current?.togglePause()}
@@ -1062,6 +1468,15 @@ export default function App() {
               >
                 Reanudar
               </button>
+              {hud.mode === 'story' && (
+                <button
+                  type="button"
+                  onClick={() => engineRef.current?.openWorldMap(hud.heroId)}
+                  className="py-2.5 px-4 rounded-2xl bg-zinc-300/75 hover:bg-zinc-200/90 border border-white/75 text-zinc-900 font-bold text-sm transition-all cursor-pointer whitespace-nowrap shadow-sm"
+                >
+                  Mapa
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => engineRef.current?.returnToTitle()}
@@ -1096,15 +1511,35 @@ export default function App() {
               <span className="text-zinc-400" aria-hidden="true">·</span>
               <span>Récord <strong className="font-mono-num text-amber-700">{hud.highScore}</strong></span>
             </div>
-            <div className="mt-6 flex gap-3">
-              <button
-                type="button"
-                onClick={() => engineRef.current?.startGame(hud.mode, hud.heroId, 0)}
-                className="flex-1 flex items-center justify-center gap-2 py-3 px-4 rounded-2xl bg-white/90 hover:bg-white border border-white text-zinc-900 font-extrabold text-sm transition-all cursor-pointer whitespace-nowrap shadow-sm"
-              >
-                <RotateCcw className="w-4 h-4" />
-                Jugar de Nuevo
-              </button>
+            <div className="mt-6 flex flex-wrap gap-2.5">
+              {hud.mode === 'story' ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => engineRef.current?.openWorldMap(hud.heroId)}
+                    className="flex-1 flex items-center justify-center gap-2 py-3 px-4 rounded-2xl bg-white/90 hover:bg-white border border-white text-zinc-900 font-extrabold text-sm transition-all cursor-pointer whitespace-nowrap shadow-sm"
+                  >
+                    <Compass className="w-4 h-4 text-sky-700" />
+                    Mapa
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => engineRef.current?.startGame('story', hud.heroId, Math.max(0, hud.level - 1), true)}
+                    className="py-3 px-4 rounded-2xl bg-zinc-300/75 hover:bg-zinc-200/90 border border-white/75 text-zinc-900 font-bold text-sm transition-all cursor-pointer whitespace-nowrap shadow-sm"
+                  >
+                    Reintentar
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => engineRef.current?.startGame(hud.mode, hud.heroId, 0)}
+                  className="flex-1 flex items-center justify-center gap-2 py-3 px-4 rounded-2xl bg-white/90 hover:bg-white border border-white text-zinc-900 font-extrabold text-sm transition-all cursor-pointer whitespace-nowrap shadow-sm"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                  Jugar de Nuevo
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => engineRef.current?.returnToTitle()}
@@ -1126,44 +1561,47 @@ export default function App() {
         </div>
       )}
 
-      {/* Controles táctiles móviles durante partida */}
-      {hud.phase === 'playing' && (
-        <div className="md:hidden absolute bottom-16 left-4 right-4 z-10 flex items-end justify-between pointer-events-none">
-          <div className="flex items-center gap-2 pointer-events-auto">
+      {/* Controles táctiles móviles durante partida (funciona en vertical y horizontal en pantalla completa) */}
+      {hud.phase === 'playing' && isTouchDevice && (
+        <div className="absolute bottom-[max(0.9rem,env(safe-area-inset-bottom))] left-[max(0.9rem,env(safe-area-inset-left))] right-[max(0.9rem,env(safe-area-inset-right))] z-10 flex items-end justify-between pointer-events-none touch-none select-none">
+          <div className="flex items-center gap-2 sm:gap-2.5 pointer-events-auto">
             <button
               type="button"
               {...bindTouch('left')}
-              className="w-12 h-12 rounded-2xl bg-zinc-200/82 border border-white/75 text-zinc-900 font-extrabold text-lg active:bg-white shadow-md"
+              className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl bg-zinc-200/78 border border-white/80 text-zinc-900 font-extrabold text-xl active:bg-white active:scale-95 shadow-lg touch-none select-none transition-transform"
+              aria-label="Mover izquierda"
             >
               ←
             </button>
             <button
               type="button"
               {...bindTouch('down')}
-              className="w-11 h-11 rounded-2xl bg-zinc-200/82 border border-white/75 text-zinc-900 font-extrabold text-base active:bg-white shadow-md"
+              className="w-12 h-12 sm:w-14 sm:h-14 rounded-2xl bg-zinc-200/78 border border-white/80 text-zinc-900 font-extrabold text-lg active:bg-white active:scale-95 shadow-lg touch-none select-none transition-transform"
+              aria-label="Bajar plataforma"
             >
               ↓
             </button>
             <button
               type="button"
               {...bindTouch('right')}
-              className="w-12 h-12 rounded-2xl bg-zinc-200/82 border border-white/75 text-zinc-900 font-extrabold text-lg active:bg-white shadow-md"
+              className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl bg-zinc-200/78 border border-white/80 text-zinc-900 font-extrabold text-xl active:bg-white active:scale-95 shadow-lg touch-none select-none transition-transform"
+              aria-label="Mover derecha"
             >
               →
             </button>
           </div>
-          <div className="flex items-center gap-2 pointer-events-auto">
+          <div className="flex items-center gap-2.5 pointer-events-auto">
             <button
               type="button"
               {...bindTouch('shoot')}
-              className="px-4 h-12 rounded-2xl bg-zinc-200/86 border border-white/80 text-zinc-900 font-extrabold text-sm active:bg-white shadow-md"
+              className="px-5 h-14 sm:h-16 rounded-2xl bg-zinc-200/82 border border-white/85 text-zinc-900 font-extrabold text-sm sm:text-base active:bg-white active:scale-95 shadow-lg touch-none select-none transition-transform"
             >
               Atacar
             </button>
             <button
               type="button"
               {...bindTouch('jump')}
-              className="px-4 h-12 rounded-2xl bg-white/90 border border-white text-zinc-900 font-extrabold text-sm active:bg-zinc-200 shadow-md"
+              className="px-5 h-14 sm:h-16 rounded-2xl bg-white/88 border border-white text-zinc-900 font-extrabold text-sm sm:text-base active:bg-zinc-200 active:scale-95 shadow-lg touch-none select-none transition-transform"
             >
               Saltar
             </button>
@@ -1171,8 +1609,8 @@ export default function App() {
         </div>
       )}
 
-      {/* Dock inferior colapsable durante partida */}
-      {hud.phase !== 'title' && (
+      {/* Dock inferior colapsable durante partida (oculto en dispositivos táctiles y en el mapa del mundo) */}
+      {hud.phase !== 'title' && hud.phase !== 'worldMap' && !isTouchDevice && (
         <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 flex flex-col items-center max-w-[94vw]">
           <button
             type="button"
